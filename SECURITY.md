@@ -4,9 +4,7 @@ Crake is early software, and nobody outside the project has audited it. This pag
 
 ## Reporting a problem
 
-Report it privately, not in a public issue.
-
-> TODO(owner): name a private contact, such as a security address or the repository's private reporting form, and how soon to expect an answer.
+Report it privately to <denis.lusson@gmail.com>, not in a public issue.
 
 Please include the version, what an attacker can do, and the smallest request or program that shows it. Only the latest version gets fixes.
 
