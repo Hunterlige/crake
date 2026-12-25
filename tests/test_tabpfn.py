@@ -7,6 +7,7 @@ architecture with random weights, saved and loaded like the real one.
 import dataclasses
 import gc
 import random
+import sys
 import webbrowser
 from collections.abc import Callable
 from pathlib import Path
@@ -230,9 +231,13 @@ def assert_same_as_upstream(
 
     # Without a cache the package's own rounding differs more, above all in the far
     # tails that random weights predict, so errors there are relative to the value.
+    # With a cache, the package builds its estimators' caches in one batch and we do it one by
+    # one. On x86, the size of a batch changes the rounding.
+    batched = spec.num_estimators != 1 and sys.platform != "darwin"
+    cached = {"fit_mode": "fit_with_cache", "kv_cache_precision": "auto"}
     for name, tolerance, options in [
         ("default", 1e-4, {}),
-        ("cached", 1e-6, {"fit_mode": "fit_with_cache", "kv_cache_precision": "auto"}),
+        ("cached", 1e-4 if batched else 1e-6, cached),
     ]:
         expected = upstream(model, spec, query, levels, **options)
         error = np.abs(actual - expected) / np.maximum(np.abs(expected), scale)

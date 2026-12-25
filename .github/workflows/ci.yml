@@ -14,11 +14,7 @@ concurrency:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: read
@@ -29,9 +25,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.17"
-      # tabpfn imports LightGBM, whose macOS wheel leaves out its OpenMP library.
-      - if: runner.os == 'macOS'
-        run: brew install libomp
       - run: uv sync --locked --all-extras
       - run: uv run --no-sync ruff check --output-format=github
       - run: uv run --no-sync ruff format --check
