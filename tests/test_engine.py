@@ -3,11 +3,14 @@
 import asyncio
 import gc
 import random
+import subprocess
+import sys
 import threading
 import time
 import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -1764,3 +1767,15 @@ def test_many_callers_with_cancellations_all_get_the_right_answers():
         assert engine._bytes == 0
 
     run(test())
+
+
+def test_models_without_torch_need_none():
+    # The server's options, then a model in numpy, where importing torch fails.
+    code = """
+import runpy, sys
+sys.modules["torch"] = None
+import crake.server
+runpy.run_path("examples/toy_model.py", run_name="__main__")
+"""
+    root = Path(__file__).parent.parent
+    subprocess.run([sys.executable, "-c", code], cwd=root, check=True)

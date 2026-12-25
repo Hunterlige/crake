@@ -10,6 +10,7 @@ a side effect of giving these two their numbers of threads.
 import asyncio
 import hashlib
 import secrets
+import sys
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Iterator, Mapping, Sequence
@@ -22,7 +23,6 @@ from typing import Any, Self
 
 import numpy as np
 import pyarrow as pa
-import torch
 
 from crake.api import (
     ClassificationResult,
@@ -262,7 +262,9 @@ class LocalEngine:
         self._max_bytes = max_bytes
         self._max_batch_rows = max_batch_rows
         self._max_query_rows = max_query_rows
-        self._threads = torch.get_num_threads()
+        # A model that runs on torch has imported it by now. Others don't need it.
+        self._torch: Any = sys.modules.get("torch")
+        self._threads = self._torch.get_num_threads() if self._torch else 1
 
         self._wake = threading.Condition(threading.Lock())
         # Guarded by _wake:
@@ -296,7 +298,7 @@ class LocalEngine:
         self._to_restore: SimpleQueue[int | None] = SimpleQueue()
         self._restorer = threading.Thread(
             target=_restore_default_threads,
-            args=(self._to_restore,),
+            args=(self._torch, self._to_restore),
             name="crake-restorer",
             daemon=True,
         )
@@ -677,11 +679,13 @@ class LocalEngine:
 
     def _use_threads(self, threads: int) -> None:
         """Set how many the calling thread uses, and no other."""
+        if self._torch is None:
+            return
         # Asking comes first for another reason too: a thread's first question to torch
         # sets its number to the default, whatever it was set to before.
-        if torch.get_num_threads() == threads:
+        if self._torch.get_num_threads() == threads:
             return
-        torch.set_num_threads(threads)
+        self._torch.set_num_threads(threads)
         # That is now also torch's default for threads that have yet to use it, such as
         # those of the program around this engine. Another thread can set the default
         # back without changing the number here.
@@ -815,7 +819,7 @@ class LocalEngine:
         self._use_threads(max(1, self._threads - busy))
 
 
-def _restore_default_threads(numbers: SimpleQueue[int | None]) -> None:
+def _restore_default_threads(torch: Any, numbers: SimpleQueue[int | None]) -> None:
     while number := numbers.get():
         torch.set_num_threads(number)
 

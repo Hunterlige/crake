@@ -191,6 +191,7 @@ def upstream(
     options = {
         "model_path": model,
         "device": "cpu",
+        "inference_precision": torch.float32,
         "n_estimators": spec.num_estimators,
         "random_state": spec.seed,
         **options,
@@ -584,3 +585,14 @@ def test_load_without_weights_explains_and_opens_no_browser(
 def test_real_weights_match_upstream(task: Task):
     backend = load(MODEL)
     assert_same_as_upstream(backend, REAL_WEIGHTS, make_spec(task), queries())
+
+
+@TASKS
+def test_cpus_with_fast_bfloat16_give_the_same_answers(
+    backend: TabPFNBackend, monkeypatch: pytest.MonkeyPatch, task: Task
+):
+    spec = make_spec(task)
+    expected = answer(backend, backend.fit(spec, nothing), queries())
+    monkeypatch.setattr("tabpfn.utils._cpu_supports_fast_bf16", lambda: True)
+    actual = answer(backend, backend.fit(spec, nothing), queries())
+    np.testing.assert_array_equal(actual, expected)

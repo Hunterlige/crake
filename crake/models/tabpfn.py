@@ -133,6 +133,9 @@ class TabPFNBackend:
             "model_path": self._specs,
             "device": self._device,
             "n_estimators": spec.num_estimators or "auto",
+            # By default the package takes bfloat16 on CPUs that are fast at it, such as
+            # AMD's Zen 4. That moves answers by 1e-3, and some of its calls then fail.
+            "inference_precision": torch.float32,
             "random_state": spec.seed,
             "categorical_features_indices": categorical,
             # `_encoder` has applied this limit already.

@@ -73,6 +73,7 @@ def test_a_failure_keeps_the_results_of_the_models_before_it(monkeypatch, tmp_pa
         return dict.fromkeys(impls, 2.0**20)
 
     monkeypatch.setattr(benchmark, "OUT", out)
+    monkeypatch.setattr(benchmark.shutil, "which", lambda tool: tool)
     monkeypatch.setattr(benchmark, "sync", lambda impl: None)
     monkeypatch.setattr(benchmark, "hyperfine", hyperfine)
     monkeypatch.setattr(datasets, "ensure", lambda name, rows: data)
