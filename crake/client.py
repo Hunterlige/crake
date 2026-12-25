@@ -169,7 +169,7 @@ class CrakeClient:
         except httpx.ConnectError as e:
             raise api.CrakeError(
                 f"no server answers at {self.base_url} ({e}). Check the address, or "
-                "start one: python -m crake.server --model kumo-tabular-small"
+                "start one: crake serve kumo-tabular-small"
             ) from None
 
     def _exchange(

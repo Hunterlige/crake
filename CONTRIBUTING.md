@@ -33,7 +33,7 @@ If you changed a model, also run `uv run --no-sync pytest -m weights`. It downlo
 - **Speed claims with numbers.** Give the command, the machine, and the result before and after. [bench/](bench/README.md) explains how to compare fairly.
 - **Small changes.** One topic each, no unrelated edits, and no options that nobody needs yet.
 - **Clear code.** Typed and short. Comments explain what the code cannot. Tests and private functions have no docstrings.
-- **Docs in plain words** that claim only what was measured or can be checked. Benchmark figures go in the README's benchmark section only.
+- **Docs in plain words** that claim only what was measured or can be checked. Benchmark figures go in the README only.
 
 ## Where things are
 
@@ -42,7 +42,7 @@ If you changed a model, also run `uv run --no-sync pytest -m weights`. It downlo
 | `crake/api.py` | What callers may ask for and what they are promised |
 | `crake/engine.py` | Queues, merging, fairness and memory |
 | `crake/backend.py`, `crake/models/` | What a model provides, and the models |
-| `crake/server.py` | The HTTP API |
+| `crake/server.py`, `crake/cli.py` | The HTTP API, and the command that starts it |
 | `crake/client.py`, `crake/estimators.py` | The Python client and the scikit-learn estimators |
 | `docs/` | [How the engine works](docs/how-it-works.md), [adding a model](docs/adding-a-model.md), [deployment](docs/deployment.md) |
 

@@ -118,7 +118,7 @@ To serve the model over HTTP it has to be part of the package:
 Now the server knows it:
 
 ```bash
-uv run --no-sync python -m crake.server --model toy
+uv run --no-sync crake serve toy
 ```
 
 ## 5. Test it

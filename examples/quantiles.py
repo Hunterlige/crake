@@ -1,7 +1,7 @@
 """Predict a range for each row, not just one number.
 
 Start a server first:
-    uv run --no-sync python -m crake.server --model kumo-tabular-small
+    crake serve kumo-tabular-small
 """
 
 from sklearn.datasets import load_diabetes

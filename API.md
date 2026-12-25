@@ -93,7 +93,7 @@ clf.predict_proba(X_test)  # sends only the new rows
 ## HTTP API
 
 ```bash
-python -m crake.server --model kumo-tabular-small --model survivalpfn-v0.1
+crake serve kumo-tabular-small survivalpfn-v0.1
 ```
 
 It loads the models and then listens on 127.0.0.1:8000. `--help` lists the options: address, threads, tenant header, allowed hosts, and the limits on a request body (128 MiB), on the estimated memory of all requests together (2 GiB) and on the memory of fitted contexts (4 GiB).

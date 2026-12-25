@@ -1598,13 +1598,13 @@ def create_app(
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(prog="python -m crake.server")
+    parser = argparse.ArgumentParser(prog="crake serve")
     parser.add_argument(
-        "--model",
-        action="append",
-        required=True,
+        "model",
+        nargs="+",
         choices=[*models.MODULES],
-        help="a model to serve; repeat it to serve several",
+        help="a model to serve, or several: %(choices)s",
+        metavar="model",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
@@ -1707,7 +1707,3 @@ def _is_local(host: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host.lower() == "localhost"
-
-
-if __name__ == "__main__":
-    main()

@@ -1748,7 +1748,7 @@ def test_command_line(monkeypatch):
     options = ["--port", "9", "--max-context-bytes", "5", "--threads", "3"]
     options += ["--namespace-header", "X-Org", "--max-body-bytes", "2500"]
     options += ["--allowed-host", "name.example", "--max-request-bytes", "50000"]
-    server.main(["--model", "tabicl-v2", "--model", "tabdpt-1.3", *options])
+    server.main(["tabicl-v2", "tabdpt-1.3", *options])
     assert loaded == ["backend tabicl-v2", "backend tabdpt-1.3", 5]
     # The second body is over the limit.
     assert served == [("127.0.0.1", 9), 200, 422, "closed"]
@@ -1756,11 +1756,11 @@ def test_command_line(monkeypatch):
     assert threads == [3]
 
     served.clear()
-    server.main(["--model", "tabicl-v2"])
+    server.main(["tabicl-v2"])
     assert served == [("127.0.0.1", 8000), 403, 403, "closed"]
     assert threads == [3]
     with pytest.raises(SystemExit):
-        server.main(["--model", "nope"])
+        server.main(["nope"])
 
 
 def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
@@ -1769,7 +1769,7 @@ def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
 
     monkeypatch.setattr(server.models, "load", refuse)
     with pytest.raises(SystemExit) as stopped:
-        server.main(["--model", "tabicl-v2", "--port", "0"])
+        server.main(["tabicl-v2", "--port", "0"])
     assert stopped.value.code == 1
     loading, error = capsys.readouterr().err.splitlines()
     assert "tabicl-v2" in loading
@@ -1781,5 +1781,5 @@ def test_a_port_in_use_is_noticed_before_models_load(monkeypatch, capsys):
     with socket.create_server(("127.0.0.1", 0)) as taken:
         port = str(taken.getsockname()[1])
         with pytest.raises(SystemExit):
-            server.main(["--model", "tabicl-v2", "--port", port])
+            server.main(["tabicl-v2", "--port", port])
     assert f"port {port} is in use" in capsys.readouterr().err

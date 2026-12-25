@@ -26,6 +26,9 @@ classifiers = [
 ]
 dependencies = ["numpy", "pyarrow"]
 
+[project.scripts]
+crake = "crake.cli:main"
+
 [project.urls]
 Repository = "https://github.com/Hunterlige/crake"
 Documentation = "https://github.com/Hunterlige/crake/blob/main/API.md"

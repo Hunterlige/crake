@@ -3,7 +3,7 @@
 # Serves one model on the CPU. The first start downloads its weights into the volume.
 #   docker build -t crake .
 #   docker run --rm -p 127.0.0.1:8000:8000 -v crake-weights:/weights crake
-# Another model: docker build --build-arg EXTRA=tabdpt ..., then docker run ... --model tabdpt-1.3
+# Another model: docker build --build-arg EXTRA=tabdpt ..., then docker run ... tabdpt-1.3
 
 FROM ghcr.io/astral-sh/uv:0.12.17@sha256:10787c682e4184e4f290de1171fd4703dc63de99221f10fe1c99002ce7fa9acc AS uv
 
@@ -32,5 +32,5 @@ EXPOSE 8000
 HEALTHCHECK --start-period=15m --start-interval=5s --interval=30s --timeout=5s \
     CMD ["python", "-c", "import urllib.request as r; r.urlopen('http://127.0.0.1:8000/v1/health/ready', timeout=4)"]
 # The server has no authentication. Naming the allowed hosts keeps web pages out.
-ENTRYPOINT ["python", "-m", "crake.server", "--host", "0.0.0.0", "--allowed-host", "localhost", "--allowed-host", "127.0.0.1"]
-CMD ["--model", "kumo-tabular-small"]
+ENTRYPOINT ["crake", "serve", "--host", "0.0.0.0", "--allowed-host", "localhost", "--allowed-host", "127.0.0.1"]
+CMD ["kumo-tabular-small"]

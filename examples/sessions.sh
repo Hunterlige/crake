@@ -2,7 +2,7 @@
 # Fit a table once over HTTP, ask about new rows, then release it. Needs curl 7.82 or later.
 #
 # Start a server first:
-#     uv run --no-sync python -m crake.server --model kumo-tabular-small
+#     crake serve kumo-tabular-small
 set -eu
 url=${CRAKE_BASE_URL:-http://127.0.0.1:8000}
 

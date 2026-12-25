@@ -1,7 +1,7 @@
 """Classify a polars table that has text and missing values.
 
 Start a server first:
-    uv run --no-sync python -m crake.server --model kumo-tabular-small
+    crake serve kumo-tabular-small
 """
 
 import numpy as np

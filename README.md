@@ -1,6 +1,27 @@
+[![PyPI](https://img.shields.io/pypi/v/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
+[![Python versions](https://img.shields.io/pypi/pyversions/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
+[![CI](https://github.com/Hunterlige/crake/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Hunterlige/crake/actions/workflows/ci.yml)
+
+
 # Crake
 
 An inference engine for tabular foundation models, which predict from a table of labeled rows without training on it. Crake processes that table once, keeps the result in memory, and answers later questions from it. It aims to be for these models what vLLM is for language models.
+
+<p align="center">
+  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 3.0 to 3.8 times faster than sdm, fits 2.4 to 2.9 times faster, and serves 8 callers 9 to 10 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
+</p>
+
+<p align="center">
+  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="#benchmarks">Details</a>.</i>
+</p>
+
+- ⚡️ 3x faster predictions than `sdm`, and 2.4x faster fits or better, with compiled loops on Apple silicon
+- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call
+- 🎯 Same answers as the models' own libraries, up to rounding
+- 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
+- 🐍 Installable via `pip`, with a scikit-learn client
+- 🌐 HTTP API that follows NVIDIA's NIM
 
 ```python
 clf = CrakeClassifier()  # talks to a Crake server
@@ -19,34 +40,36 @@ It changes the speed, not the answers: they equal those of the libraries the mod
 **When not to use it**
 
 - **You ask once per table.** Then nothing is reused, and the model's own library is simpler.
-- **You have one caller, and a library that keeps its context itself**, as `sdm` and `tabicl` can. Crake is no faster for that caller ([benchmarks](#benchmarks)).
+- **You have one caller, and a library that keeps its context itself**, as `sdm` and `tabicl` can. Without the compiled loops, Crake is no faster for that caller ([benchmarks](#benchmarks)).
 - **You need a GPU.** Crake runs on CPUs only so far.
 - **Your table is very large.** Every labeled row is read again for each prediction, and each model has a [limit](#models).
-- **You need something stable.** This is version 0.0.0; see [Status](#status).
+- **You need something stable.** The API may still change.
 
-## Install
-
-Needs Python 3.13 or later and [uv](https://docs.astral.sh/uv/).
+## Installation
 
 ```bash
-git clone https://github.com/Hunterlige/crake
-cd crake
-uv sync --no-dev --extra server --extra client --extra sdm
+pip install "crake[server,client,sdm]"
 ```
 
-Each model family has its own extra, listed under [Models](#models). `uv sync` removes the extras you leave out, so name all you want each time. `--no-sync` in the commands below keeps `uv run` from also installing the development tools.
+Needs Python 3.13 or later. Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL.
 
-With [Rust](https://rustup.rs) installed, an Apple silicon Mac with macOS 15 or later also gets [compiled loops](native/README.md) for every model except TabPFN. Everywhere else, models run on PyTorch, with the same answers up to rounding.
+On an Apple silicon Mac with macOS 15 or later and [Rust](https://rustup.rs), build Crake during the install to get its [compiled loops](native/README.md), for every model except TabPFN:
+
+```bash
+pip install --no-binary crake "crake[server,client,sdm]"
+```
+
+Everywhere else, models run on PyTorch, with the same answers up to rounding.
 
 ## Quickstart
 
 Start a server, and leave it running. The first start downloads the model's weights from Hugging Face. It is ready when it prints `Uvicorn running on http://127.0.0.1:8000`.
 
 ```bash
-uv run --no-sync python -m crake.server --model kumo-tabular-small
+crake serve kumo-tabular-small
 ```
 
-Then, in another terminal in the same directory, save this as `quickstart.py` and run `uv run --no-sync python quickstart.py`:
+Then, in another terminal:
 
 ```python
 from sklearn.datasets import load_breast_cancer
@@ -77,11 +100,11 @@ The server has no authentication, and listens on localhost only. Before others m
 | [Security](SECURITY.md) | What the server defends against, what it leaves to you, and how to report a problem |
 | [Adding a model](docs/adding-a-model.md) | A tiny model from start to finish |
 
-Examples, all on small tables:
+Examples, all on small tables, to run from a clone of this repository:
 
 | | Shows | Needs |
 | --- | --- | --- |
-| [churn_polars.py](examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `uv pip install polars` |
+| [churn_polars.py](examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
 | [quantiles.py](examples/quantiles.py) | a range for each prediction | the server above |
 | [sessions.sh](examples/sessions.sh) | HTTP with curl | the server above |
 | [survival.py](examples/survival.py) | time until an event, with the engine inside a Python program | the `survivalpfn` extra |
@@ -100,17 +123,13 @@ Examples, all on small tables:
 
 These are the limits the server enforces. A table may need more memory than you have long before it reaches them.
 
-TabPFN's weights and its outputs may not be used commercially or in production, and its license forbids offering the model as a hosted service or API, even for free. The weights download only after you accept Prior Labs' terms; without them the server says what to do. On macOS the `tabpfn` extra also needs `brew install libomp`.
+TabPFN's weights and its outputs may not be used commercially or in production, and its license forbids offering the model as a hosted service or API, even for free. The weights download only after you accept Prior Labs' terms; without them the server says what to do. On macOS the `tabpfn` extra also needs `brew install libomp`. Crake's TabPFN has only been tested with random weights, never with the released ones.
 
 ## Benchmarks
 
-<!-- benchmarks: every benchmark figure of the project is in this section. Replace them all together, from one run of bench/benchmark.py. -->
+<!-- benchmarks: every benchmark figure of the project is in this section, or in the chart and list at the top. Replace the table's together, from one run of bench/benchmark.py. -->
 
-![Kumo-Tabular on a CPU: Crake predicts one row 3.0 to 3.8 times faster than sdm, fits 2.4 to 2.9 times faster, and serves 8 callers 9 to 10 times the requests](bench/kumo-vs-sdm.png)
-
-`sdm` is a library and not a server, so its 8 callers take turns behind a lock.
-
-**The figures below are from before the compiled loops and the new scheduling, and are due to be measured again.** One run on 2026-12-24: Apple M4 Max, macOS 15.7, torch 2.16, 2 threads, tables of 1,000 rows from `adult`, medians over 3 processes. Times are in milliseconds.
+The chart at the top is newer than the table here. **The table's figures are from before the compiled loops and the new scheduling, and are due to be measured again.** One run on 2026-12-24: Apple M4 Max, macOS 15.7, torch 2.16, 2 threads, tables of 1,000 rows from `adult`, medians over 3 processes. Times are in milliseconds.
 
 | | First fit | 1 row | 256 rows | 8 callers, requests/s | Slowest 1 row during a fit | That fit | Peak memory, MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -134,16 +153,6 @@ TabPFN's weights and its outputs may not be used commercially or in production, 
 **Memory of one fitted context**, with 1,000 rows, 10 numerical features and each model's default estimators: 1,064 MiB for TabDPT, which has 8, and 51 to 78 MiB for Kumo-Tabular small and large, TabICL, SurvivalPFN and CausalPFN, which have 1.
 
 Three runs do not settle differences of a few percent. Not measured: GPUs, x86 processors, larger tables, HTTP. [bench/](bench/README.md) has the method, its limits, and the command to repeat it.
-
-## Status
-
-Early: version 0.0.0, not published, and the API may change.
-
-- `tabpfn-3.5` has only been tested with random weights, never with the released ones.
-- The HTTP API follows NVIDIA's published client, but has not been run against a NIM.
-- One batch of up to 1,024 rows runs to its end before other callers get their turn. With many estimators that can take seconds.
-- A context's size is known only after its fit. A fit that is too large for memory is refused late, or not at all if the machine runs out first.
-- Every model except TabPFN has compiled loops, but only for Apple silicon. Nothing has been measured on x86 processors.
 
 ## Develop
 

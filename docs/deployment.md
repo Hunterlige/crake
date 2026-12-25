@@ -5,7 +5,7 @@ Crake is one process that holds weights and fitted contexts in memory. It has no
 ## One server
 
 ```bash
-uv run --no-sync python -m crake.server --model kumo-tabular-small --threads 4 --max-context-bytes 8589934592
+crake serve kumo-tabular-small --threads 4 --max-context-bytes 8589934592
 ```
 
 It listens only once its models are loaded, so a server that answers `GET /v1/health/ready` is ready. The answer turns to 503 if the engine stops; then restart the process.
@@ -107,7 +107,7 @@ server {
 Each replica then runs with
 
 ```bash
-uv run --no-sync python -m crake.server --model kumo-tabular-small --host 0.0.0.0 --namespace-header X-Org --allowed-host crake
+crake serve kumo-tabular-small --host 0.0.0.0 --namespace-header X-Org --allowed-host crake
 ```
 
 where `crake` is the name of the `upstream` block, which nginx sends as `Host`. The Python client sends its key as `Authorization: Bearer ...`: set `CRAKE_BASE_URL` and `CRAKE_API_KEY`.
