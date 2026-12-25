@@ -1,0 +1,9 @@
+# Only what the image is built from.
+*
+!crake
+!LICENSE
+!THIRD_PARTY_NOTICES.md
+!README.md
+!pyproject.toml
+!uv.lock
+**/__pycache__

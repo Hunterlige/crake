@@ -1,0 +1,29 @@
+name: Weights tests
+
+# Started by hand. Downloads the models' public weights from Hugging Face.
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Runner
+        type: choice
+        options: [ubuntu-latest, macos-latest]
+
+permissions: {}
+
+jobs:
+  weights:
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.17"
+      - run: uv sync --locked --extra client --extra server --extra sdm --extra tabdpt --extra survivalpfn --extra causalpfn
+      # Without TabPFN, whose weights need someone to accept Prior Labs' terms.
+      - run: uv run --no-sync pytest -m weights --ignore tests/test_tabpfn.py --durations 10

@@ -1,0 +1,14 @@
+[package]
+name = "crake-native"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "crake_native"
+crate-type = ["cdylib"]
+
+[profile.release]
+# A panic must not unwind into Python.
+panic = "abort"

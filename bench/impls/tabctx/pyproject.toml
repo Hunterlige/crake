@@ -1,0 +1,9 @@
+[project]
+name = "bench-tabctx"
+version = "0"
+description = "tabctx, the closest serving engine"
+requires-python = "==3.13.*"
+dependencies = ["tabctx[tabicl,tabdpt] @ git+https://github.com/VectorInstitute/tabctx@80f77b718dd044b27c15a22a6cd13b780b3dcd71"]
+
+[tool.uv]
+package = false

@@ -1,0 +1,38 @@
+name: Release
+
+# Publishes a pushed tag such as v0.1.0 to PyPI. Nothing runs until the owner has
+#   1. registered this repository, `release.yml` and the environment `pypi` as a trusted
+#      publisher of `crake` on PyPI,
+#   2. created the environment `pypi` in the repository's settings, with a required reviewer
+#      and `v*` as the only tags allowed to deploy,
+#   3. set the repository variable PYPI_PUBLISHING to `true`.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  ci:
+    if: vars.PYPI_PUBLISHING == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/crake
+    permissions:
+      id-token: write # Proves to PyPI which workflow this is, in place of a password.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Check that the tag is the package's version
+        run: ls "dist/crake-${GITHUB_REF_NAME#v}.tar.gz"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

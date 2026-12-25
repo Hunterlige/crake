@@ -1,0 +1,1016 @@
+"""The engine: many contexts and callers over two threads that run every model.
+
+Callers are asyncio tasks. They queue work under a lock that is only ever held for
+bookkeeping. One thread, the worker, runs all predicts, answers through each caller's event
+loop, stores fits and counts their bytes. The other runs the fits it is given, one at a
+time, so predicts and a fit share the CPU and not a thread. A third does nothing but undo
+a side effect of giving these two their numbers of threads.
+"""
+
+import asyncio
+import hashlib
+import secrets
+import threading
+from collections import OrderedDict, deque
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from itertools import chain
+from math import inf
+from queue import SimpleQueue
+from time import monotonic
+from typing import Any, Self
+
+import numpy as np
+import pyarrow as pa
+import torch
+
+from crake.api import (
+    ClassificationResult,
+    ColumnType,
+    ContextNotFoundError,
+    ContextSpec,
+    ContextSummary,
+    CrakeError,
+    EngineClosedError,
+    InvalidRequestError,
+    ModelInfo,
+    ModelNotFoundError,
+    OverloadedError,
+    RegressionResult,
+    Result,
+    SurvivalResult,
+    Timing,
+    TooLargeError,
+    TreatmentEffectResult,
+)
+from crake.backend import Backend
+
+DEFAULT_MAX_BYTES = 4 << 30
+
+DEFAULT_MAX_QUERY_ROWS = 16_384
+
+# Hashing this much takes about a millisecond; more would hold up the event loop.
+_HASH_INLINE_BYTES = 1 << 20
+# A column costs a few microseconds however short it is, as much as hashing this.
+_HASH_COLUMN_BYTES = 4 << 10
+
+# How long after a predict a fit still leaves its threads free.
+_PREDICTS_LINGER = 0.05
+
+# How long the next batch waits for the callers that the last one answered: this share of
+# the time that one took, and at most so many seconds. With half, TabDPT answered fewer
+# requests over HTTP than without waiting: its batches take about as long as handling
+# the requests, which goes on during a batch.
+_GATHER_SHARE = 0.25
+_GATHER_SECONDS = 0.02
+# Each time they don't come, twice as many batches go without waiting, up to this many.
+_MAX_UNGATHERED = 64
+
+
+class _Abandoned(BaseException):
+    """Raised out of a checkpoint. Not an Exception, so that backends do not catch it."""
+
+
+@dataclass(eq=False)
+class _Reply[T]:
+    """Where the worker sends one caller's answer."""
+
+    future: asyncio.Future[T] | None
+    """None once the caller has stopped waiting."""
+
+    def send(self, answer: T | BaseException) -> None:
+        future = self.future
+        if future is None:
+            return
+        try:
+            future.get_loop().call_soon_threadsafe(_settle, future, answer)
+        except RuntimeError:
+            pass  # The caller's event loop has closed, so nobody is waiting.
+
+    async def wait(self) -> T:
+        future = self.future
+        assert future is not None
+        try:
+            return await future
+        finally:
+            # The future keeps its error, whose traceback leads to frames that hold this
+            # reply. Such a cycle would keep rows and fits until garbage is collected.
+            self.future = None
+            del future
+
+
+def _settle(future: asyncio.Future[Any], answer: object) -> None:
+    if future.done():
+        return
+    if isinstance(answer, BaseException):
+        # A future refuses StopIteration, and SystemExit would stop the event loop.
+        if isinstance(answer, StopIteration) or not isinstance(answer, Exception):
+            answer = RuntimeError(f"the model raised {answer!r}")
+        future.set_exception(answer)
+    else:
+        future.set_result(answer)
+
+
+@dataclass(eq=False)
+class _Request:
+    rows: pa.Table
+    """Those not answered yet."""
+    reply: _Reply[Result]
+    submitted: float
+    size: int
+    """The number of rows it came with."""
+    cancelled: bool = False
+    piece: object = None
+    """Requests merge only within a piece. A batch that can't run as one is cut up."""
+    parts: list[Result] = field(default_factory=list)
+    """The answers so far, for one with more rows than a batch."""
+    predicting: float = 0.0
+    """The seconds these took."""
+
+
+@dataclass(eq=False)
+class _Entry:
+    """One fit: queued, running or stored."""
+
+    backend: Backend[Any]
+    summary: ContextSummary
+    namespace: str | None
+    spec: ContextSpec | None
+    """Until it is fitted."""
+    owner: _Reply[None] | None = None
+    """Set for contexts from `fit`, which are never evicted."""
+    id: str = ""
+    key: tuple[str, bytes] | None = None
+    """Set for one-shot fits that equal ones may reuse."""
+    ttl: float = inf
+    closed: bool = False
+    """No new requests can reach it; it goes once those waiting are answered."""
+    waiting: deque[_Request] = field(default_factory=deque)
+    serving: list[_Request] = field(default_factory=list)
+    fitted: Any = None
+    nbytes: int = 0
+    fit_started: float = 0.0
+    fit_stopped: float = 0.0
+    expires: float = inf
+    callers: int = 0
+    """How many the last batch answered or left waiting, or 0 if they have too many rows
+    to ever be one batch."""
+    gather_until: float = 0.0
+    ungathered: int = 0
+    """How many more batches start without waiting for callers."""
+    misses: int = 0
+    """How often in a row they did not come."""
+
+    @property
+    def held(self) -> bool:
+        return self.owner is not None and not self.closed
+
+    @property
+    def wanted(self) -> bool:
+        return bool(self.waiting) or self.held
+
+    def expired(self, now: float) -> bool:
+        return not self.waiting and not self.serving and now >= self.expires
+
+    def take(self, max_rows: int) -> list[_Request]:
+        """Requests that together have at most `max_rows`, or a single larger one."""
+        batch: list[_Request] = []
+        rows = 0
+        piece = self.waiting[0].piece if self.waiting else None
+        while self.waiting and self.waiting[0].piece is piece:
+            rows += self.waiting[0].rows.num_rows
+            if batch and rows > max_rows:
+                break
+            batch.append(self.waiting.popleft())
+        return batch
+
+    def timing(self, request: _Request, stopped: float) -> Timing:
+        # A request that joined a running fit waited for only the rest of it.
+        overlap = self.fit_stopped - max(self.fit_started, request.submitted)
+        fit = max(0.0, overlap)
+        taken = stopped - request.submitted
+        return Timing(
+            queued=max(0.0, taken - request.predicting - fit),
+            fit=fit,
+            predict=request.predicting,
+        )
+
+
+class LocalContext:
+    """A context held by a caller of `LocalEngine`."""
+
+    def __init__(self, engine: "LocalEngine", entry: _Entry) -> None:
+        self._engine = engine
+        self._entry = entry
+
+    @property
+    def id(self) -> str:
+        return self._entry.id
+
+    @property
+    def summary(self) -> ContextSummary:
+        return self._entry.summary
+
+    async def predict(self, rows: pa.Table) -> Result:
+        return await self._engine._predict_held(self._entry, rows)
+
+    async def close(self) -> None:
+        self._engine._close_held(self._entry)
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+
+class LocalEngine:
+    """Runs `backends` in this process. It implements `crake.api.Engine`."""
+
+    def __init__(
+        self,
+        backends: Sequence[Backend[Any]],
+        *,
+        max_bytes: int = DEFAULT_MAX_BYTES,
+        max_batch_rows: int = 1024,
+        max_query_rows: int = DEFAULT_MAX_QUERY_ROWS,
+    ) -> None:
+        """Models get as many threads as torch has in the thread that calls this. A fit
+        and the predicts beside it share them, but each has at least one: with a single
+        thread to share, two cores can be busy.
+
+        max_bytes: the memory all stored fits may hold. Weights, and what a fit or
+            predict needs while it runs, come on top.
+        max_batch_rows: how many rows merged requests may add up to. By about 1,000 rows
+            the fixed cost of a call is spread thin, and a larger batch mostly makes
+            its first requests wait for its last. A larger request is cut into batches
+            of this size, and others get their turn between them.
+        max_query_rows: how many rows one request may ask about. A regression answers
+            each with 8 KB.
+        """
+        self._backends: dict[str, Backend[Any]] = {}
+        for backend in backends:
+            if backend.info.id in self._backends:
+                raise ValueError(f"two models are named {backend.info.id!r}")
+            self._backends[backend.info.id] = backend
+        infos = []
+        for backend in backends:
+            free = [a for a in backend.info.aliases if a not in self._backends]
+            self._backends |= dict.fromkeys(free, backend)
+            infos.append(replace(backend.info, aliases=tuple(free)))
+        self._infos = tuple(infos)
+        self._max_bytes = max_bytes
+        self._max_batch_rows = max_batch_rows
+        self._max_query_rows = max_query_rows
+        self._threads = torch.get_num_threads()
+
+        self._wake = threading.Condition(threading.Lock())
+        # Guarded by _wake:
+        self._stopping = False
+        self._held: dict[str, _Entry] = {}
+        self._reusable: dict[tuple[str, bytes], _Entry] = {}
+        self._fits: OrderedDict[str | None, deque[_Entry]] = OrderedDict()
+        """Those waiting, by namespace. The namespace whose turn is next is first."""
+        self._last_fitted: str | None = None
+        """The namespace that had the last turn."""
+        self._ready: OrderedDict[_Entry, None] = OrderedDict()
+        """Fitted entries with requests waiting; the next to be served is first."""
+        self._to_release: list[_Entry] = []
+        self._next_sweep = inf
+        """No context expires before this."""
+        self._fitting: _Entry | None = None
+        """Until its outcome is dealt with, so that only one fit at a time uses memory."""
+        self._outcome: tuple[Any, int] | None = None
+        """What that fit returned and its bytes, or what it raised."""
+        # Written by the worker, and read without the lock, since a fit that reads an old
+        # value only has the wrong number of threads until its next checkpoint:
+        self._predict_threads = 0
+        self._predicts_until = -inf
+        """When the fit may use those threads again."""
+        # Used by the worker only:
+        self._stored: OrderedDict[_Entry, None] = OrderedDict()
+        """Every fitted entry, least recently used first."""
+        self._bytes = 0
+
+        # Daemons, so that a program that forgets `close` can still exit.
+        self._to_restore: SimpleQueue[int | None] = SimpleQueue()
+        self._restorer = threading.Thread(
+            target=_restore_default_threads,
+            args=(self._to_restore,),
+            name="crake-restorer",
+            daemon=True,
+        )
+        self._restorer.start()
+        self._to_fit: SimpleQueue[tuple[_Entry, ContextSpec] | None] = SimpleQueue()
+        self._fitter = threading.Thread(
+            target=self._run_fits, name="crake-fitter", daemon=True
+        )
+        self._fitter.start()
+        self._worker = threading.Thread(
+            target=self._work, name="crake-worker", daemon=True
+        )
+        self._worker.start()
+
+    # Callers' side
+
+    def models(self) -> Sequence[ModelInfo]:
+        return self._infos
+
+    def is_running(self) -> bool:
+        with self._wake:
+            return not self._stopping
+
+    async def fit(
+        self,
+        spec: ContextSpec,
+        *,
+        namespace: str | None = None,
+        idle_ttl_seconds: float | None = None,
+    ) -> LocalContext:
+        if idle_ttl_seconds is not None and not idle_ttl_seconds > 0:
+            raise InvalidRequestError("idle_ttl_seconds must be positive")
+        backend, spec = self._resolve(spec)
+        owner = _Reply[None](asyncio.get_running_loop().create_future())
+        entry = _Entry(
+            backend=backend,
+            summary=_summary(spec),
+            namespace=namespace,
+            spec=spec,
+            owner=owner,
+            id=secrets.token_urlsafe(24),
+            ttl=inf if idle_ttl_seconds is None else idle_ttl_seconds,
+        )
+        with self._wake:
+            self._check_open()
+            self._fits.setdefault(namespace, deque()).append(entry)
+            self._wake.notify()
+        try:
+            await owner.wait()
+        except asyncio.CancelledError:
+            # Also when the fit has just finished: nobody would hold the context.
+            self._close_held(entry)
+            raise
+        return LocalContext(self, entry)
+
+    def context(self, context_id: str, *, namespace: str | None = None) -> LocalContext:
+        with self._wake:
+            self._check_open()
+            entry = self._held.get(context_id)
+            if (
+                entry is None
+                or entry.namespace != namespace
+                or entry.expired(monotonic())
+            ):
+                raise _not_found(context_id)
+        return LocalContext(self, entry)
+
+    async def predict(
+        self, spec: ContextSpec, rows: pa.Table, *, namespace: str | None = None
+    ) -> Result:
+        backend, spec = self._resolve(spec)
+        request = _request(rows, spec.features, self._max_query_rows)
+        key = None
+        if namespace is not None:
+            size = spec.rows.get_total_buffer_size()
+            size += len(spec.features) * _HASH_COLUMN_BYTES
+            if size > _HASH_INLINE_BYTES:
+                digest = await asyncio.to_thread(_digest, spec)
+            else:
+                digest = _digest(spec)
+            key = None if digest is None else (namespace, digest)
+        with self._wake:
+            self._check_open()
+            entry = None if key is None else self._reusable.get(key)
+            if entry is None:
+                entry = _Entry(
+                    backend=backend,
+                    summary=_summary(spec),
+                    namespace=namespace,
+                    spec=spec,
+                    key=key,
+                    closed=key is None,
+                )
+                if key is not None:
+                    self._reusable[key] = entry
+                self._fits.setdefault(namespace, deque()).append(entry)
+            self._enqueue(entry, request)
+        return await self._answer_to(entry, request)
+
+    async def close(self) -> None:
+        with self._wake:
+            self._stopping = True
+            self._wake.notify()
+        await asyncio.to_thread(self._worker.join)
+
+    async def _predict_held(self, entry: _Entry, rows: pa.Table) -> Result:
+        request = _request(rows, entry.summary.features, self._max_query_rows)
+        with self._wake:
+            self._check_open()
+            if entry.closed or entry.expired(request.submitted):
+                raise _not_found(entry.id)
+            self._enqueue(entry, request)
+        return await self._answer_to(entry, request)
+
+    def _close_held(self, entry: _Entry) -> None:
+        with self._wake:
+            self._unlink(entry)
+            self._to_release.append(entry)
+            self._wake.notify()
+
+    async def _answer_to(self, entry: _Entry, request: _Request) -> Result:
+        try:
+            return await request.reply.wait()
+        except asyncio.CancelledError:
+            with self._wake:
+                request.cancelled = True
+                if request in entry.waiting:
+                    entry.waiting.remove(request)
+                if entry.closed and not entry.waiting:
+                    self._to_release.append(entry)
+                    self._wake.notify()
+            raise
+
+    def _resolve(self, spec: ContextSpec) -> tuple[Backend[Any], ContextSpec]:
+        backend = self._backends.get(spec.model)
+        if backend is None:
+            known = [info.id for info in self._infos]
+            raise ModelNotFoundError(
+                f"unknown model {spec.model!r}; use one of {known}"
+            )
+        info = backend.info
+        if spec.task not in info.tasks:
+            raise InvalidRequestError(f"{info.id} does not do {spec.task}")
+        for name, count, limit in (
+            ("context rows", spec.rows.num_rows, info.max_context_rows),
+            ("features", len(spec.features), info.max_features),
+        ):
+            if count > limit:
+                raise TooLargeError(f"{info.id} takes {limit} {name}, not {count}")
+        return backend, replace(
+            spec,
+            model=info.id,
+            features=dict(spec.features),
+            num_estimators=spec.num_estimators or info.default_num_estimators,
+        )
+
+    # Under the lock
+
+    def _check_open(self) -> None:
+        if self._stopping:
+            raise _closing()
+
+    def _enqueue(self, entry: _Entry, request: _Request) -> None:
+        entry.waiting.append(request)
+        entry.expires = request.submitted + entry.ttl
+        if entry.fitted is not None:
+            self._ready[entry] = None
+        self._wake.notify()
+
+    def _unlink(self, entry: _Entry) -> None:
+        entry.closed = True
+        self._held.pop(entry.id, None)
+        if entry.key is not None and self._reusable.get(entry.key) is entry:
+            del self._reusable[entry.key]
+
+    def _fit_is_due(self) -> bool:
+        if self._fitting is None:
+            return bool(self._fits)
+        return self._outcome is not None
+
+    # The worker
+
+    def _work(self) -> None:
+        try:
+            while self._wait():
+                self._sweep()
+                self._end_fit()
+                self._start_fit()
+                self._gather()
+                self._serve_next()
+        finally:
+            # Also if the engine itself has a bug: callers get an error, not a hang.
+            self._stop()
+
+    def _wait(self) -> bool:
+        with self._wake:
+            while not (
+                self._stopping or self._ready or self._to_release or self._fit_is_due()
+            ):
+                left = self._next_sweep - monotonic()
+                if left <= 0:
+                    break
+                self._wake.wait(None if left == inf else min(left, 3600.0))
+            return not self._stopping
+
+    def _stop(self) -> None:
+        with self._wake:
+            self._stopping = True
+            entries = [*chain.from_iterable(self._fits.values()), *self._stored]
+            if self._fitting is not None:
+                entries.append(self._fitting)
+            self._fits.clear()
+        for entry in entries:
+            self._fail(entry, _closing())
+            entry.fitted = None
+        self._stored.clear()
+        self._bytes = 0
+        self._to_fit.put(None)
+        self._fitter.join()  # Its fit ends at the next checkpoint.
+        self._to_restore.put(None)
+        self._restorer.join()
+        self._fitting = self._outcome = None
+
+    def _sweep(self) -> None:
+        """Release what has been closed or has expired."""
+        with self._wake:
+            now = monotonic()
+            if now >= self._next_sweep:
+                for entry in [e for e in self._held.values() if e.expired(now)]:
+                    self._unlink(entry)
+                    self._to_release.append(entry)
+                self._next_sweep = min(
+                    (e.expires for e in self._held.values()), default=inf
+                )
+            closed, self._to_release = self._to_release, []
+        for entry in closed:
+            self._release_if_done(entry)
+
+    def _release_if_done(self, entry: _Entry) -> None:
+        if entry.closed and not entry.waiting and entry in self._stored:
+            del self._stored[entry]
+            self._bytes -= entry.nbytes
+            entry.fitted = None
+
+    def _gather(self) -> None:
+        # The callers that the last batch answered get a moment to ask again. If the first
+        # to return started the next one, the others would wait for it, and the callers
+        # would stay split into groups that wait for each other, although a batch of
+        # several rows takes little longer than one of two.
+        with self._wake:
+            if len(self._ready) != 1:
+                return
+            [entry] = self._ready
+            if len(entry.waiting) >= entry.callers:
+                if entry.callers > 1:
+                    entry.ungathered = entry.misses = 0
+                return
+            if entry.ungathered:
+                entry.ungathered -= 1
+                return
+            if (
+                entry.closed
+                or not entry.waiting
+                or entry.waiting[0].piece is not None
+                or sum(r.rows.num_rows for r in entry.waiting) >= self._max_batch_rows
+            ):
+                return
+            while (left := entry.gather_until - monotonic()) > 0:
+                came = self._wake.wait(left)
+                if len(entry.waiting) >= entry.callers:
+                    entry.misses = 0
+                    return
+                if self._stopping or len(self._ready) != 1 or self._fit_is_due():
+                    return
+                if not came:
+                    entry.ungathered = min(_MAX_UNGATHERED, 1 << entry.misses)
+                    entry.misses += 1
+                    return
+
+    def _serve_next(self) -> None:
+        with self._wake:
+            if self._stopping or not self._ready:
+                return
+            entry, _ = self._ready.popitem(last=False)
+        self._serve(entry)
+
+    def _serve(self, entry: _Entry) -> None:
+        """Make at most one call to the model, so that others get their turn after it."""
+        with self._wake:
+            entry.serving = entry.take(self._max_batch_rows)
+            if not entry.serving:
+                self._ready.pop(entry, None)
+                return  # All cancelled, and the entry may be released by now.
+        started = monotonic()
+        unanswered = self._answer(entry, entry.serving)
+        stopped = monotonic()
+        self._predicts_until = stopped + _PREDICTS_LINGER
+        with self._wake:
+            left = set(unanswered)
+            callers = [request for request in entry.serving if request not in left]
+            entry.serving = []
+            for request in reversed(unanswered):
+                if request.cancelled:
+                    continue
+                if request.parts:  # The rest of a large one lets others go first.
+                    entry.waiting.append(request)
+                else:
+                    entry.waiting.appendleft(request)
+            entry.expires = stopped + entry.ttl
+            callers += entry.waiting
+            # If they ask for as many rows again and these are too many for one batch,
+            # waiting would leave the model idle and still not bring them together.
+            fit = sum(request.size for request in callers) <= self._max_batch_rows
+            entry.callers = len(callers) if fit else 0
+            patience = min(_GATHER_SHARE * (stopped - started), _GATHER_SECONDS)
+            entry.gather_until = stopped + patience
+            if entry.waiting:
+                self._ready[entry] = None
+            else:
+                self._ready.pop(entry, None)
+        self._stored.move_to_end(entry)
+        self._release_if_done(entry)
+
+    def _answer(self, entry: _Entry, batch: list[_Request]) -> list[_Request]:
+        """Answer what one call can, and return what is left, in pieces that can merge."""
+        group, rest = batch, []
+        started = monotonic()
+        try:
+            group, rest = _first_schema(batch, entry.summary.features)
+            rows = group[0].rows.slice(0, self._max_batch_rows)
+            if len(group) > 1:
+                rows = pa.concat_tables([r.rows for r in group]).combine_chunks()
+            self._share_threads(rows.num_rows, entry.summary.num_estimators)
+            result = entry.backend.predict(entry.fitted, rows)
+            stopped = monotonic()
+            answers: list[Result] = []
+            start = 0
+            for request in group:
+                stop = start + min(request.rows.num_rows, rows.num_rows)
+                answers.append(result.slice(start, stop))
+                start = stop
+            if group[0].rows.num_rows > rows.num_rows:
+                [request] = group
+                request.parts += answers
+                request.predicting += stopped - started
+                request.rows = request.rows.slice(rows.num_rows)
+                request.piece = None
+                return [request, *rest]
+            for i, request in enumerate(group):
+                request.predicting += stopped - started
+                timing = entry.timing(request, stopped)
+                answer = _joined([*request.parts, answers[i]])
+                answers[i] = replace(answer, timing=timing)
+        except BaseException as e:  # noqa: BLE001 (it goes to the caller)
+            if len(group) == 1:
+                group[0].reply.send(e)
+                return rest
+        else:
+            for request, answer in zip(group, answers, strict=True):
+                request.reply.send(answer)
+            return rest
+        # Halving finds the one at fault in few calls, and the others stay merged.
+        half = len(group) // 2
+        _set_apart(group[:half])
+        _set_apart(group[half:])
+        return [*group, *rest]
+
+    def _share_threads(self, rows: int, estimators: int) -> None:
+        # On an M4 Max, the compiled loops then took at most a fifth longer than with their
+        # best number, for 1 to 256 rows, and used fewer cores for few rows. Over HTTP,
+        # where the size of a batch keeps changing, both TabDPT and Kumo answered more
+        # requests with powers of two than with a thread for every row.
+        threads = max(2, 1 << (rows * estimators - 1).bit_length())
+        most = self._threads if self._fitting is None else self._threads // 2
+        self._predict_threads = max(1, min(threads, most))
+        self._predicts_until = inf
+        self._use_threads(self._predict_threads)
+
+    def _use_threads(self, threads: int) -> None:
+        """Set how many the calling thread uses, and no other."""
+        # Asking comes first for another reason too: a thread's first question to torch
+        # sets its number to the default, whatever it was set to before.
+        if torch.get_num_threads() == threads:
+            return
+        torch.set_num_threads(threads)
+        # That is now also torch's default for threads that have yet to use it, such as
+        # those of the program around this engine. Another thread can set the default
+        # back without changing the number here.
+        self._to_restore.put(self._threads)
+
+    def _start_fit(self) -> None:
+        with self._wake:
+            if self._stopping or self._fitting is not None or not self._fits:
+                return
+            if self._last_fitted in self._fits:
+                self._fits.move_to_end(self._last_fitted)
+            namespace, queue = next(iter(self._fits.items()))
+            entry = queue.popleft()
+            if not queue:
+                del self._fits[namespace]
+            if not entry.wanted:
+                self._unlink(entry)
+                return
+            self._last_fitted = namespace
+        spec, entry.spec = entry.spec, None
+        assert spec is not None
+        self._sweep()
+        if self._held_bytes() >= self._max_bytes:
+            self._fail(entry, _full())  # Its size is not known, but nothing would fit.
+            return
+        self._fitting = entry
+        self._to_fit.put((entry, spec))
+
+    def _end_fit(self) -> None:
+        with self._wake:
+            entry, outcome = self._fitting, self._outcome
+            self._outcome = None
+        if entry is None or outcome is None:
+            return
+        fitted, nbytes = outcome
+        if isinstance(fitted, BaseException):
+            self._fail(entry, fitted)
+        elif refusal := self._make_room(nbytes):
+            self._fail(entry, refusal)
+        else:
+            self._store(entry, fitted, nbytes)
+        self._fitting = None
+
+    def _held_bytes(self) -> int:
+        return sum(entry.nbytes for entry in self._stored if entry.held)
+
+    def _make_room(self, nbytes: int) -> CrakeError | None:
+        """Evict what it takes, or return why not.
+
+        It does not raise, since the error's traceback would keep the refused fit alive
+        for as long as the caller keeps the error.
+        """
+        if nbytes > self._max_bytes:
+            return TooLargeError(
+                f"the fitted context takes {nbytes} bytes of at most {self._max_bytes}"
+            )
+        self._sweep()
+        if self._held_bytes() + nbytes > self._max_bytes:
+            return _full()
+        for entry in [entry for entry in self._stored if not entry.held]:
+            if self._bytes + nbytes <= self._max_bytes:
+                break
+            with self._wake:
+                self._unlink(entry)
+            # Nothing new can arrive now, so this ends.
+            while entry.waiting:
+                if self._stopping:
+                    return _closing()
+                self._serve_next()  # Not only this one, which may have many rows.
+            self._release_if_done(entry)
+        return None
+
+    def _store(self, entry: _Entry, fitted: Any, nbytes: int) -> None:
+        self._stored[entry] = None
+        self._bytes += nbytes
+        with self._wake:
+            entry.fitted = fitted
+            entry.nbytes = nbytes
+            entry.expires = monotonic() + entry.ttl
+            if entry.waiting:
+                self._ready[entry] = None
+            if entry.owner is not None and entry.held:
+                self._held[entry.id] = entry
+                self._next_sweep = min(self._next_sweep, entry.expires)
+                entry.owner.send(None)
+        self._release_if_done(entry)
+
+    def _fail(self, entry: _Entry, error: BaseException) -> None:
+        with self._wake:
+            self._unlink(entry)
+            unanswered = [*entry.serving, *entry.waiting]
+            entry.waiting.clear()
+        if entry.owner is not None:
+            entry.owner.send(error)
+        for request in unanswered:
+            request.reply.send(error)
+
+    # The fitter
+
+    def _run_fits(self) -> None:
+        while job := self._to_fit.get():
+            self._fit(*job)
+            del job  # It would keep the last context until the next fit.
+
+    def _fit(self, entry: _Entry, spec: ContextSpec) -> None:
+        def checkpoint() -> None:
+            with self._wake:
+                if self._stopping or not entry.wanted:
+                    # Under the lock, so that no equal request joins a dead fit.
+                    self._unlink(entry)
+                    raise _Abandoned
+            self._take_free_threads()
+
+        self._take_free_threads()
+        entry.fit_started = monotonic()
+        try:
+            fitted = entry.backend.fit(spec, checkpoint)
+            outcome = fitted, fitted.nbytes
+        except _Abandoned:
+            outcome = _closing(), 0
+        except BaseException as e:  # noqa: BLE001 (it goes to the caller)
+            outcome = e, 0
+        entry.fit_stopped = monotonic()
+        with self._wake:
+            self._outcome = outcome
+            self._wake.notify()
+        del outcome  # An error's traceback leads here, and would never be freed.
+
+    def _take_free_threads(self) -> None:
+        busy = self._predict_threads if monotonic() < self._predicts_until else 0
+        self._use_threads(max(1, self._threads - busy))
+
+
+def _restore_default_threads(numbers: SimpleQueue[int | None]) -> None:
+    while number := numbers.get():
+        torch.set_num_threads(number)
+
+
+def _not_found(context_id: str) -> ContextNotFoundError:
+    return ContextNotFoundError(f"no open context {context_id!r}")
+
+
+def _closing() -> EngineClosedError:
+    return EngineClosedError("the engine is closed")
+
+
+def _full() -> OverloadedError:
+    return OverloadedError("open contexts take all the memory for contexts")
+
+
+def _summary(spec: ContextSpec) -> ContextSummary:
+    assert spec.num_estimators is not None
+    return ContextSummary(
+        model=spec.model,
+        task=spec.task,
+        target=spec.target,
+        features=spec.features,
+        num_estimators=spec.num_estimators,
+        seed=spec.seed,
+        num_rows=spec.rows.num_rows,
+    )
+
+
+# Queries
+
+
+def _request(
+    rows: pa.Table, features: Mapping[str, ColumnType], max_rows: int
+) -> _Request:
+    if rows.num_rows == 0:
+        raise InvalidRequestError("there are no rows to predict")
+    if rows.num_rows > max_rows:
+        raise TooLargeError(
+            f"one request can ask about {max_rows} rows, not {rows.num_rows}; "
+            "send several"
+        )
+    present = [name for name in rows.column_names if name in features]
+    if missing := features.keys() - present:
+        raise InvalidRequestError(f"rows are missing columns {sorted(missing)}")
+    if len(present) > len(features):
+        raise InvalidRequestError("rows name a feature twice")
+    return _Request(
+        # Requests that differ only in the rest can now merge.
+        rows=rows.select([*features]).replace_schema_metadata(None),
+        reply=_Reply(asyncio.get_running_loop().create_future()),
+        submitted=monotonic(),
+        size=rows.num_rows,
+    )
+
+
+def _joined(parts: list[Result]) -> Result:
+    """The answer to all rows of one request, from those to its rows in turn."""
+    first = parts[0]
+    if len(parts) == 1:
+        return first
+    match first:
+        case ClassificationResult():
+            names = ["probabilities"]
+        case RegressionResult():
+            names = ["values"] if first.means is None else ["values", "means"]
+        case SurvivalResult():
+            names = ["edges", "probabilities"]
+        case TreatmentEffectResult():
+            names = ["untreated", "treated"]
+    return replace(
+        first, **{n: np.concatenate([getattr(p, n) for p in parts]) for n in names}
+    )
+
+
+def _first_schema(
+    batch: list[_Request], features: Mapping[str, ColumnType]
+) -> tuple[list[_Request], list[_Request]]:
+    """The requests that can merge with the first, and the others in pieces that can."""
+    first = batch[0].rows.schema
+    if all(request.rows.schema.equals(first, check_metadata=True) for request in batch):
+        return batch, []
+    # By name, since not every type can be hashed. Should two types share a name, the
+    # tables don't concatenate, and the group is halved like any that fails.
+    groups: dict[str, list[_Request]] = {}
+    for request in batch:
+        request.rows = _numbers_as_floats(request.rows, features)
+        groups.setdefault(str(request.rows.schema), []).append(request)
+    group, *others = groups.values()
+    for other in others:
+        _set_apart(other)
+    return group, [request for other in others for request in other]
+
+
+def _set_apart(group: list[_Request]) -> None:
+    piece = object()
+    for request in group:
+        request.piece = piece
+
+
+def _numbers_as_floats(rows: pa.Table, features: Mapping[str, ColumnType]) -> pa.Table:
+    """Without the differences between, say, 1, 1.5 and null in a numerical column.
+
+    Models read those as floats anyway. Categories are left alone: 1 and 1.0 can be
+    different ones.
+    """
+
+    def plain(name: str) -> pa.ChunkedArray:
+        column = rows.column(name)
+        kind = column.type
+        if features[name] is ColumnType.NUMERICAL and (
+            pa.types.is_integer(kind)
+            or pa.types.is_floating(kind)
+            or pa.types.is_null(kind)
+        ):
+            return column.cast(pa.float64(), safe=False)
+        return column
+
+    return pa.Table.from_arrays([plain(n) for n in features], names=[*features])
+
+
+# Content hashes of specs
+
+
+def _digest(spec: ContextSpec) -> bytes | None:
+    """Equal only for specs that fit the same context, or None if it can't tell.
+
+    It covers every column the fit reads, whatever their offsets, chunks and order in
+    the table. Equal values stored as different types count as different.
+    """
+    labels = [c for c in (spec.target, spec.event, spec.treatment) if c is not None]
+    header = (
+        spec.model,
+        str(spec.task),
+        (spec.target, spec.event, spec.treatment),
+        [(name, str(kind)) for name, kind in spec.features.items()],
+        spec.num_estimators,
+        spec.seed,
+    )
+    # SHA-256, since tenants choose the bytes and a collision would mix up answers.
+    hasher = hashlib.sha256(repr(header).encode())
+    try:
+        for name in (*spec.features, *labels):
+            for piece in _pieces(spec.rows.column(name).combine_chunks()):
+                hasher.update(len(piece).to_bytes(8, "little"))
+                hasher.update(piece)
+    except (_UnhashableColumn, pa.ArrowNotImplementedError):
+        return None
+    return hasher.digest()
+
+
+class _UnhashableColumn(Exception):
+    pass
+
+
+def _pieces(values: pa.Array | pa.ChunkedArray) -> Iterator[bytes | pa.Buffer]:
+    if isinstance(values, pa.ChunkedArray):
+        raise _UnhashableColumn  # Too long for one array.
+    kind = values.type
+    yield f"{kind} {len(values)} {values.null_count}".encode()
+    if pa.types.is_string_view(kind):
+        yield from _pieces(values.cast(pa.large_string()))
+        return
+    if values.null_count:
+        yield from _pieces(values.is_null())
+        values = values.drop_null()  # The bytes under a null are arbitrary.
+    if len(values) == 0:
+        return
+    if pa.types.is_dictionary(kind):
+        yield from _pieces(values.indices)
+        yield from _pieces(values.dictionary)
+    elif pa.types.is_boolean(kind):
+        yield from _pieces(values.cast(pa.uint8()))
+    elif (
+        pa.types.is_primitive(kind)
+        or pa.types.is_decimal(kind)
+        or pa.types.is_fixed_size_binary(kind)
+    ):
+        data = values.buffers()[1]
+        assert data is not None
+        width = kind.byte_width
+        yield data.slice(values.offset * width, len(values) * width)
+    elif (
+        pa.types.is_string(kind)
+        or pa.types.is_binary(kind)
+        or pa.types.is_large_string(kind)
+        or pa.types.is_large_binary(kind)
+    ):
+        large = pa.types.is_large_string(kind) or pa.types.is_large_binary(kind)
+        _, ends, data = values.buffers()
+        assert ends is not None
+        offsets = np.frombuffer(ends, dtype=np.int64 if large else np.int32)
+        offsets = offsets[values.offset : values.offset + len(values) + 1]
+        yield (offsets - offsets[0]).tobytes()
+        if data is not None:
+            yield data.slice(int(offsets[0]), int(offsets[-1] - offsets[0]))
+    else:
+        raise _UnhashableColumn

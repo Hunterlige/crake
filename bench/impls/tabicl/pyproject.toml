@@ -1,0 +1,9 @@
+[project]
+name = "bench-tabicl"
+version = "0"
+description = "TabICL from its authors"
+requires-python = "==3.13.*"
+dependencies = ["tabicl==2.2.1", "torch", "scikit-learn"]
+
+[tool.uv]
+package = false

@@ -1,0 +1,76 @@
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13"]
+# uv_build, plus the compiled loops where they can be built.
+build-backend = "build_crake"
+backend-path = ["native"]
+
+[project]
+name = "crake"
+version = "0.0.0"
+description = "An inference engine for tabular foundation models"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+keywords = ["foundation-models", "in-context-learning", "inference", "tabular-data"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
+dependencies = ["numpy", "pyarrow"]
+
+[project.urls]
+Repository = "https://github.com/Hunterlige/crake"
+Documentation = "https://github.com/Hunterlige/crake/blob/main/API.md"
+Issues = "https://github.com/Hunterlige/crake/issues"
+
+[project.optional-dependencies]
+client = ["httpx", "scikit-learn>=1.6"]
+server = ["starlette", "uvicorn", "python-multipart"]
+# Pinned, like TabPFN to a minor release, since the backends use private functions.
+sdm = ["structured-data-models==0.4.0"]
+survivalpfn = ["survivalpfn==0.1.0"]
+causalpfn = ["causalpfn==0.1.5"]
+tabdpt = ["tabdpt>=1.3.2,<1.4"]
+# The weights are for non-commercial use, and download only after accepting Prior Labs' terms.
+tabpfn = ["tabpfn>=10.5,<10.6"]
+
+[dependency-groups]
+dev = ["duckdb", "httpx", "pandas", "pyright", "pytest", "ruff", "torch", { include-group = "bench" }]
+bench = ["polars", "scikit-learn"]
+
+# PyTorch's own index has CPU builds for Linux. PyPI's bring gigabytes of CUDA libraries.
+# This applies to checkouts and the Docker image, not to an installed wheel.
+[tool.uv.sources]
+torch = { index = "pytorch-cpu", marker = "sys_platform == 'linux'" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv]
+# `uv sync` rebuilds the package, and so the library, when one of these changes.
+cache-keys = [{ file = "pyproject.toml" }, { file = "native/Cargo.*" }, { file = "native/build_crake.py" }, { file = "native/src/*.rs" }]
+
+[tool.uv.build-backend]
+module-root = ""
+source-include = ["native/Cargo.toml", "native/Cargo.lock", "native/build_crake.py", "native/src/*.rs"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "bench/test_bench.py"]
+markers = ["weights: loads real model weights (deselect with -m 'not weights')"]
+
+[tool.ruff]
+extend-exclude = ["experiments"]
+
+[tool.pyright]
+# The adapters import packages that only their own projects under bench/impls have.
+exclude = ["**/.*", "**/__pycache__", "experiments", "bench/adapters/tabctx.py", "bench/adapters/tabicl.py"]

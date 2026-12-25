@@ -1,0 +1,9 @@
+[project]
+name = "bench-sdm"
+version = "0"
+description = "NVIDIA structured-data-models"
+requires-python = "==3.13.*"
+dependencies = ["structured-data-models==0.4.0", "scikit-learn"]
+
+[tool.uv]
+package = false

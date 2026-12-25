@@ -1,0 +1,279 @@
+"""A client for a Crake server, or any server with NVIDIA's session endpoints."""
+
+import json
+import os
+import re
+import time
+import weakref
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
+
+import httpx
+import pyarrow as pa
+
+from crake import api
+from crake.tables import plain
+
+BASE_URL_ENV = "CRAKE_BASE_URL"
+API_KEY_ENV = "CRAKE_API_KEY"
+_ERRORS = {
+    error.code: error
+    for error in (
+        api.InvalidRequestError,
+        api.TooLargeError,
+        api.ModelNotFoundError,
+        api.ContextNotFoundError,
+        api.OverloadedError,
+        api.EngineClosedError,
+    )
+}
+_RELEASE_TIMEOUT_SECONDS = 2.0
+_MAX_ANSWER_BYTES = 256 << 20
+_MAX_MESSAGE_CHARACTERS = 2000
+# It goes into paths, so another one could lead the client's key to another endpoint.
+_is_session_id = re.compile(r"(?!\.+$)[\w.~:=-]{1,256}", re.ASCII).fullmatch
+
+
+class ArrowTable(Protocol):
+    """A table of polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule
+    interface."""
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+
+
+class CrakeClient:
+    """Safe to share between threads and estimators.
+
+    Args:
+        base_url: Default `$CRAKE_BASE_URL`, else http://127.0.0.1:8000. It is shown and
+            pickled, so it may not hold a password.
+        api_key: Sent as a bearer token, for a gateway in front of the server. Default
+            `$CRAKE_API_KEY`. Never pickled, so a saved model does not hold it.
+        timeout_seconds: How long one request may take. A fit can take minutes on a CPU.
+    """
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        *,
+        api_key: str | None = None,
+        timeout_seconds: float = 600.0,
+    ) -> None:
+        self.base_url = (
+            base_url or os.environ.get(BASE_URL_ENV) or "http://127.0.0.1:8000"
+        )
+        self.timeout_seconds = timeout_seconds
+        self._api_key = api_key
+        self._http = self._connect()
+        weakref.finalize(self, self._http.close)
+
+    def _connect(self) -> httpx.Client:
+        key = self._api_key or os.environ.get(API_KEY_ENV) or ""
+        # Neither error repeats the secret, as httpx's own would.
+        if re.search(r"[^!-~]", key):
+            raise ValueError("the API key holds a space, line break or other character")
+        url = httpx.URL(self.base_url)
+        if url.userinfo:
+            raise ValueError("base_url may not hold a user or password; use api_key")
+        if url.scheme not in ("http", "https") or not url.host:
+            raise ValueError("base_url must be like http://127.0.0.1:8000")
+        # Not compressed, since a small answer could then fill the memory.
+        headers = {"Accept-Encoding": "identity"}
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        return httpx.Client(
+            base_url=self.base_url, timeout=self.timeout_seconds, headers=headers
+        )
+
+    def __repr__(self) -> str:
+        return f"CrakeClient({self.base_url!r})"
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {"base_url": self.base_url, "timeout_seconds": self.timeout_seconds}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__init__(state["base_url"], timeout_seconds=state["timeout_seconds"])
+
+    # scikit-learn deep-copies an estimator's parameters whenever it clones one.
+    def __deepcopy__(self, memo: dict[int, Any]) -> "CrakeClient":
+        return self
+
+    def models(self) -> list[str]:
+        """The ids the server answers to, its default first."""
+        data = _member(self._send("GET", "/v1/models"), "data", list)
+        return [_member(model, "id", str) for model in data]
+
+    def fit(
+        self,
+        rows: ArrowTable,
+        *,
+        target: str,
+        features: Mapping[str, api.ColumnType],
+        task: api.Task,
+        model: str,
+        num_estimators: int | None = None,
+    ) -> "Session":
+        """Fit a classification or regression context and keep it on the server."""
+        table = _sendable(rows)
+        types = {field.name: _dtype(field.type) for field in table.schema}
+        columns: dict[str, dict[str, str]] = {
+            name: {"dtype": types[name], "stype": str(kind)}
+            for name, kind in features.items()
+        }
+        body: dict[str, Any] = {
+            "model": model,
+            "task": {
+                "kind": str(task),
+                "target": {"column_name": target, "dtype": types[target]},
+            },
+            "schema": {
+                "instance_table": {
+                    "columns": columns | {target: {"dtype": types[target]}}
+                }
+            },
+        }
+        if num_estimators is not None:
+            body["inference"] = {"num_estimators": num_estimators}
+        session_id = _member(
+            self._post("/v1/sessions", body, "context", table), "session_id", str
+        )
+        if not _is_session_id(session_id):
+            raise _malformed("its session_id has characters that ids do not")
+        return Session(self, session_id)
+
+    def _post(self, path: str, body: dict[str, Any], half: str, rows: pa.Table) -> Any:
+        """Send `rows` as the body's `half`: "context" or "predict"."""
+        table = {"format": "arrow_ipc", "transport": "multipart", "part": "rows"}
+        request = json.dumps({**body, half: {"instance_table": table}})
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, rows.schema) as writer:
+            writer.write_table(rows)
+        return self._send(
+            "POST",
+            path,
+            files={
+                "request": ("request", request, "application/json"),
+                "rows": (
+                    "rows",
+                    sink.getvalue().to_pybytes(),
+                    "application/vnd.apache.arrow.stream",
+                ),
+            },
+        )
+
+    def _send(
+        self, method: str, path: str, *, timeout: float | None = None, **content: Any
+    ) -> Any:
+        try:
+            return self._exchange(method, path, timeout, content)
+        except httpx.ConnectError as e:
+            raise api.CrakeError(
+                f"no server answers at {self.base_url} ({e}). Check the address, or "
+                "start one: python -m crake.server --model kumo-tabular-small"
+            ) from None
+
+    def _exchange(
+        self, method: str, path: str, timeout: float | None, content: dict[str, Any]
+    ) -> Any:
+        timeout = self.timeout_seconds if timeout is None else timeout
+        deadline = time.monotonic() + timeout
+        with self._http.stream(method, path, timeout=timeout, **content) as response:
+            if response.headers.get("content-encoding", "identity") != "identity":
+                raise _malformed("it is compressed, which the client did not ask for")
+            body = bytearray()
+            for chunk in response.iter_raw():
+                body += chunk
+                if len(body) > _MAX_ANSWER_BYTES:
+                    raise _malformed(f"it exceeds {_MAX_ANSWER_BYTES} bytes")
+                # httpx's own limit is on the wait for each chunk.
+                if time.monotonic() > deadline:
+                    raise httpx.ReadTimeout("the answer took too long")
+        try:
+            answer = json.loads(body) if body else None
+        except (ValueError, RecursionError):
+            answer = None
+            if response.is_success:
+                raise _malformed("it is not JSON") from None
+        if response.is_success:
+            return answer
+        raise _error(response, answer, body)
+
+    def _release(self, session_id: str) -> None:
+        # Best effort: the server may be gone, or have expired the session already.
+        try:
+            self._send(
+                "DELETE",
+                f"/v1/sessions/{session_id}",
+                timeout=_RELEASE_TIMEOUT_SECONDS,
+            )
+        except (httpx.HTTPError, api.CrakeError, RuntimeError):
+            pass
+
+
+class Session:
+    """A fitted context on the server, released when closed or garbage collected."""
+
+    def __init__(self, client: CrakeClient, session_id: str) -> None:
+        self.id = session_id
+        self._client = client
+        self.close = weakref.finalize(self, client._release, session_id)
+
+    def predict(
+        self,
+        rows: ArrowTable,
+        *,
+        fields: Sequence[str],
+        quantile_levels: Sequence[float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """One item per row, in order. Raises ContextNotFoundError once it is gone."""
+        output: dict[str, Any] = {"fields": list(fields)}
+        if quantile_levels is not None:
+            output["quantile_levels"] = list(quantile_levels)
+        path = f"/v1/sessions/{self.id}/predictions"
+        table = _sendable(rows)
+        answer = self._client._post(path, {"output": output}, "predict", table)
+        items = _member(answer, "predictions", list)
+        items = sorted(items, key=lambda item: _member(item, "row_index", int))
+        # Otherwise answers would silently go to other rows than their own.
+        if [item["row_index"] for item in items] != [*range(table.num_rows)]:
+            raise _malformed("it does not answer each row once")
+        return items
+
+
+def _sendable(rows: ArrowTable) -> pa.Table:
+    table = pa.table(rows)
+    # The server refuses string_view columns, and schemas have no type for dictionaries.
+    return pa.table([plain(c) for c in table.columns], names=table.column_names)
+
+
+def _dtype(kind: pa.DataType) -> str:
+    if pa.types.is_large_string(kind):
+        return "string"
+    # Arrow prints float64 as "double" and float32 as "float".
+    return {"double": "float64", "float": "float32"}.get(str(kind), str(kind))
+
+
+def _member[T](answer: Any, name: str, kind: type[T]) -> T:
+    value = answer.get(name) if isinstance(answer, dict) else None
+    if not isinstance(value, kind):
+        raise _malformed(f"it has no {name}")
+    return value
+
+
+def _malformed(why: str) -> api.CrakeError:
+    return api.CrakeError(f"the server's answer can't be used: {why}")
+
+
+def _error(response: httpx.Response, problem: Any, body: bytearray) -> api.CrakeError:
+    if not isinstance(problem, dict):
+        problem = {}
+    text = body[: 4 * _MAX_MESSAGE_CHARACTERS].decode(errors="replace")
+    message = str(problem.get("detail") or text or response.reason_phrase)
+    message = message[:_MAX_MESSAGE_CHARACTERS]
+    kind = _ERRORS.get(str(problem.get("code")))
+    if kind is None:
+        sent = response.request
+        return api.CrakeError(
+            f"HTTP {response.status_code} from {sent.method} {sent.url}: {message}"
+        )
+    return kind(message)

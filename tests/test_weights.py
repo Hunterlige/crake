@@ -1,0 +1,37 @@
+from typing import Any
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from crake import models
+from crake.weights import store_by_column
+
+
+def linears(model):
+    return [m for m in model.modules() if isinstance(m, torch.nn.Linear)]
+
+
+def test_only_the_layout_changes():
+    model = torch.nn.Sequential(
+        torch.nn.Linear(5, 7),
+        torch.nn.Sequential(torch.nn.Linear(7, 3, bias=False)),
+        torch.nn.LayerNorm(3),
+    )
+    before = {name: value.clone() for name, value in model.state_dict().items()}
+    store_by_column(model)
+    after = model.state_dict()
+    assert before.keys() == after.keys()
+    for name, value in before.items():
+        assert torch.equal(after[name], value)
+    assert [m.weight.stride() for m in linears(model)] == [(1, 7), (1, 3)]
+
+
+@pytest.mark.weights
+@pytest.mark.parametrize("name", ["tabdpt-1.3", "survivalpfn-v0.1", "causalpfn-v0"])
+def test_loaded_models_store_weights_by_column(name):
+    pytest.importorskip(models.MODULES[name])
+    backend: Any = models.load(name)
+    network = backend._model if name == "tabdpt-1.3" else backend._net
+    assert linears(network)
+    assert all(m.weight.mT.is_contiguous() for m in linears(network))

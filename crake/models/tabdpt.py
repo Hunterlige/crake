@@ -1,0 +1,526 @@
+"""TabDPT 1.3 with its context cached: upstream's network and weights, our forward pass.
+
+The layers run compiled where `crake.native` can, and on PyTorch elsewhere.
+
+Upstream runs the context rows again on every predict. Its rows attend to context rows
+only, so here a fit keeps each layer's keys and values, and a predict runs just its rows.
+
+Answers equal upstream's up to float32 rounding, which the network can magnify for a rare
+row (1e-3 in probability on one table, where nudging upstream's own input by 1e-7 did as
+much). The exception is tables of more than 128 features whose rank is below 128. Their last
+principal components are only rounding, which standardizing blows up, so there upstream's
+own answer to a row changes with the rows beside it.
+"""
+
+# Adapted from TabDPT (Apache-2.0) and rewritten; see THIRD_PARTY_NOTICES.md.
+
+import json
+import math
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, fields
+from typing import cast
+
+import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
+import torch
+import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+from safetensors.torch import load_file
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
+from tabdpt.model import TabDPTModel, TransformerEncoderLayer
+from tabdpt.utils import generate_random_permutation, maskmean, maskstd, normalize_data
+from torch import Tensor
+
+from crake.api import (
+    QUANTILE_LEVELS,
+    ClassificationResult,
+    ContextSpec,
+    InvalidRequestError,
+    ModelInfo,
+    ModelNotFoundError,
+    RegressionResult,
+    Result,
+    Task,
+)
+from crake.backend import Checkpoint
+from crake.native import fit_units
+from crake.native import tabdpt as native
+from crake.tables import FeatureEncoder, classes_and_codes, floats
+from crake.weights import store_by_column
+
+MODEL_ID = "tabdpt-1.3"
+REPO = "Layer6/TabDPT"
+REVISION = "a5ca6e01c0fa09ec68c73e958e5199d1932abb3a"
+WEIGHTS = "tabdpt1_3.safetensors"
+
+# `ensemble_predict_proba` and `predict` upstream.
+DEFAULT_ESTIMATORS = 8
+# Upstream sets no limit: it reduces more than 128 features with PCA. This is the widest
+# table in the dataset lists of its repository.
+MAX_FEATURES = 14_892
+# The default of upstream's estimators, and what the network was trained with.
+CLIP_SIGMAS = 8
+# Rows run at once, which bounds a predict's memory and a fit's time between checkpoints.
+# Torch's CPU attention is up to twice as slow with fewer than 768.
+BLOCK_ROWS = 1024
+# Heads a fit runs between checkpoints. A block's attention takes time in proportion to the
+# context, and unlike fewer rows, fewer heads at once cost nothing up to 8 threads.
+BLOCK_HEADS = 2
+
+
+@dataclass(frozen=True, eq=False)
+class Columns:
+    """The encoded features to the network's inputs, using only context statistics."""
+
+    kept: npt.NDArray[np.intp]
+    """Upstream drops features whose context mean is NaN: those with no value in the context,
+    or with values so large that their sum overflows."""
+    fill: npt.NDArray[np.float64]
+    mean: npt.NDArray[np.float64]
+    scale: npt.NDArray[np.float64]
+    projection: Tensor | None
+    clip: tuple[Tensor, Tensor]
+    center: Tensor
+    spread: Tensor
+    clip_again: tuple[Tensor, Tensor]
+
+    def apply(self, encoded: npt.NDArray[np.float64]) -> Tensor:
+        x = encoded[:, self.kept]
+        x = (np.where(np.isnan(x), self.fill, x) - self.mean) / self.scale
+        inputs = torch.from_numpy(x).float()
+        if self.projection is not None:
+            # In float64, since a principal component with almost no variance magnifies
+            # rounding, which in float32 depends on how many rows are multiplied at once.
+            inputs = (inputs.double() @ self.projection.double()).float()
+        return self.normalize(inputs)
+
+    def normalize(self, inputs: Tensor) -> Tensor:
+        x = (inputs.clip(*self.clip) - self.center) / self.spread
+        return x.clip(*self.clip_again).nan_to_num(nan=0.0, posinf=0.0, neginf=0.0)
+
+
+@dataclass(frozen=True, eq=False)
+class ClassLabels:
+    classes: tuple[str, ...]
+    digits: Tensor
+    """[estimators, digits, classes]: the network's labels for each class. It knows 16, so
+    more classes are written in base 16, with one pass per digit."""
+
+
+@dataclass(frozen=True, eq=False)
+class ValueLabels:
+    borders: Tensor
+    """The edges of the network's bins, in the target's unit."""
+
+
+@dataclass(frozen=True, eq=False)
+class TabDPTFitted:
+    """One pass per estimator, or per estimator and digit with more than 16 classes."""
+
+    encoder: FeatureEncoder
+    columns: Columns
+    orders: Tensor
+    """[passes, features]: the order in which each pass sees the features."""
+    scale: float
+    keys: tuple[Tensor, ...]
+    """Per layer, [passes, heads, thinking and context rows, channels]. The compiled loops
+    have the last two the other way round."""
+    values: tuple[Tensor, ...]
+    labels: ClassLabels | ValueLabels
+
+    @property
+    def nbytes(self) -> int:
+        return self.encoder.nbytes + _nbytes(
+            (self.columns, self.orders, self.keys, self.values, self.labels)
+        )
+
+
+class TabDPTBackend:
+    def __init__(self, model: TabDPTModel, max_context_rows: int) -> None:
+        self._model = model
+        self._layers = [
+            cast(TransformerEncoderLayer, layer) for layer in model.transformer_encoder
+        ]
+        self._loops = native.load(self._layers)
+        self._info = ModelInfo(
+            id=MODEL_ID,
+            tasks=frozenset({Task.CLASSIFICATION, Task.REGRESSION}),
+            default_num_estimators=DEFAULT_ESTIMATORS,
+            max_context_rows=max_context_rows,
+            max_features=MAX_FEATURES,
+        )
+
+    @property
+    def info(self) -> ModelInfo:
+        return self._info
+
+    @torch.inference_mode()
+    def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> TabDPTFitted:
+        if not 0 <= spec.seed < 2**64:
+            raise InvalidRequestError("seed must lie between 0 and 2**64 - 1")
+        seeds = _estimator_seeds(
+            spec.seed, spec.num_estimators or self._info.default_num_estimators
+        )
+        # One [passes per estimator, rows] tensor of network labels per estimator.
+        if spec.task is Task.CLASSIFICATION:
+            labels, targets = self._class_labels(spec, seeds)
+        else:
+            labels, targets = self._value_labels(spec, len(seeds))
+
+        encoder = FeatureEncoder.fit(spec)
+        columns, inputs = _fit_columns(
+            _finite(encoder.encode(spec.rows)), self._model.num_features, spec.seed
+        )
+        checkpoint()
+
+        orders = torch.stack(
+            [generate_random_permutation(inputs.shape[1], seed) for seed in seeds]
+        )
+        passes = sum(len(target) for target in targets)
+        rows = self._model.n_thinking_rows + len(inputs)
+        first = self._layers[0]
+        shape = (passes, first.num_heads, rows, first.head_dim)
+        by_channel = (passes, first.num_heads, first.head_dim, rows)
+        keys = tuple(
+            torch.empty(by_channel if self._loops else shape) for _ in self._layers
+        )
+        values = tuple(torch.empty(shape) for _ in self._layers)
+        beta = first.get_scale_param(rows, device=inputs.device, dtype=inputs.dtype)
+        scale = float(beta / math.sqrt(first.head_dim))
+
+        done = 0
+        for order, target in zip(orders, targets, strict=True):
+            x = self._embed(inputs[:, order])
+            for labels_in_pass in target:
+                self._run_context(
+                    x,
+                    labels_in_pass,
+                    [k[done] for k in keys],
+                    [v[done] for v in values],
+                    scale,
+                    checkpoint,
+                )
+                done += 1
+        return TabDPTFitted(
+            encoder=encoder,
+            columns=columns,
+            orders=orders.repeat_interleave(passes // len(seeds), dim=0),
+            scale=scale,
+            keys=keys,
+            values=values,
+            labels=labels,
+        )
+
+    @torch.inference_mode()
+    def predict(self, fitted: TabDPTFitted, rows: pa.Table) -> Result:
+        inputs = fitted.columns.apply(_finite(fitted.encoder.encode(rows)))
+        # An empty table still makes one pass, so that its answer has the right shape.
+        chunks = inputs.split(BLOCK_ROWS)
+        hidden = (self._run_queries(fitted, chunk) for chunk in chunks)
+        match fitted.labels:
+            case ClassLabels() as labels:
+                probabilities = [self._probabilities(labels, h) for h in hidden]
+                return ClassificationResult(
+                    classes=labels.classes,
+                    probabilities=torch.cat(probabilities).numpy(),
+                )
+            case ValueLabels() as labels:
+                parts = [self._quantiles_and_mean(labels, h) for h in hidden]
+                quantiles, means = (torch.cat(p) for p in zip(*parts, strict=True))
+                return RegressionResult(
+                    levels=QUANTILE_LEVELS,
+                    values=quantiles.double().numpy(),
+                    means=means.double().numpy(),
+                )
+
+    def _class_labels(
+        self, spec: ContextSpec, seeds: list[int]
+    ) -> tuple[ClassLabels, list[Tensor]]:
+        classes, codes = classes_and_codes(spec.target, spec.rows.column(spec.target))
+        count = len(classes)
+        if count < 2:
+            raise InvalidRequestError("the target needs at least two classes")
+        base, num_digits = self._model.n_out, 1
+        while base**num_digits < count:
+            num_digits += 1
+        # Upstream shuffles the classes only when it ensembles.
+        shuffled = [
+            generate_random_permutation(count, seed).argsort()
+            if len(seeds) > 1
+            else torch.arange(count)
+            for seed in seeds
+        ]
+        powers = base ** torch.arange(num_digits)
+        digits = torch.stack(shuffled)[:, None] // powers[:, None] % base
+        targets = [d[:, torch.from_numpy(codes)] for d in digits]
+        return ClassLabels(classes=classes, digits=digits), targets
+
+    def _value_labels(
+        self, spec: ContextSpec, estimators: int
+    ) -> tuple[ValueLabels, list[Tensor]]:
+        # Arrow's memory is read-only, which torch warns about unless it copies.
+        y = torch.tensor(floats(spec.target, spec.rows.column(spec.target))).float()
+        if len(y) < 2:
+            raise InvalidRequestError("regression needs at least two context rows")
+        if not y.isfinite().all():
+            raise InvalidRequestError("the target holds values that are not finite")
+        y, mean, std = normalize_data(y, return_mean_std=True)
+        model = self._model
+        bins = torch.linspace(
+            model.regression_bin_min,
+            model.regression_bin_max,
+            model.regression_bin_count + 1,
+        )
+        borders = bins * std + mean
+        if not borders.isfinite().all():
+            raise InvalidRequestError(
+                "the target's values are too far apart for float32"
+            )
+        return ValueLabels(borders=borders), [y[None]] * estimators
+
+    def _embed(self, inputs: Tensor) -> Tensor:
+        # Upstream pads narrow tables with zeros, which add nothing to this product.
+        encoder = self._model.encoder
+        weight = encoder.weight[:, : inputs.shape[-1]]
+        return self._model.enc_norm(F.linear(inputs, weight, encoder.bias))
+
+    def _run_context(
+        self,
+        embedded: Tensor,
+        target: Tensor,
+        keys: list[Tensor],
+        values: list[Tensor],
+        scale: float,
+        checkpoint: Checkpoint,
+    ) -> None:
+        # Writes one pass's keys and values, each [heads, rows, channels], in place.
+        model = self._model
+        thinking = model.n_thinking_rows
+        x = torch.cat([model.thinking_embed, embedded])
+        cache = self._loops.cache(keys, values, scale) if self._loops else None
+        for i, layer in enumerate(self._layers):
+            if target.is_floating_point():
+                y = model.reg_y_encoders[i](target[:, None])
+            else:
+                y = model.cls_y_encoders[i](target)
+            y = torch.cat([y.new_zeros(thinking, y.shape[1]), y])
+            if self._loops and cache:
+                for unit in fit_units(len(x), len(x)):
+                    self._loops.fit(i, unit, x, y, cache)
+                    checkpoint()
+                continue
+            for part in _blocks(len(x)):
+                h = layer.attn_norm(x[part])
+                k = layer.k_norm(_heads(layer, layer.k_proj(h)))
+                keys[i][:, part] = k
+                h = torch.cat([h, y[part]], dim=-1)
+                values[i][:, part] = _heads(layer, layer.v_proj(h))
+                checkpoint()
+            if i == len(self._layers) - 1:
+                return  # Nothing reads the context rows after the last keys and values.
+            for part in _blocks(len(x)):
+                x[part] = _run_layer(
+                    layer,
+                    x[None, part],
+                    keys[i][None],
+                    values[i][None],
+                    scale,
+                    checkpoint,
+                )[0]
+                checkpoint()
+
+    def _run_queries(self, fitted: TabDPTFitted, inputs: Tensor) -> Tensor:
+        x = self._embed(inputs[:, fitted.orders].transpose(0, 1))
+        if self._loops:
+            cache = self._loops.cache(fitted.keys, fitted.values, fitted.scale)
+            self._loops.predict(x, cache)
+            return x
+        for layer, k, v in zip(self._layers, fitted.keys, fitted.values, strict=True):
+            x = _run_layer(layer, x, k, v, fitted.scale)
+        return x
+
+    def _head(self, x: Tensor, outputs: slice) -> Tensor:
+        # Only the last layer's slice, so that the other task's outputs cost nothing.
+        head = cast(Callable[[Tensor], Tensor], self._model.head[:-1])
+        last = cast(torch.nn.Linear, self._model.head[-1])
+        return F.linear(head(x), last.weight[outputs], last.bias[outputs])
+
+    def _probabilities(self, labels: ClassLabels, hidden: Tensor) -> Tensor:
+        estimators, num_digits, count = labels.digits.shape
+        # Upstream ignores labels beyond the last class, but not beyond the last digit.
+        width = min(count, self._model.n_out)
+        scores = self._head(hidden, slice(width)).log_softmax(-1)
+        scores = scores.unflatten(0, (estimators, num_digits))
+        digits = labels.digits[:, :, None].expand(-1, -1, scores.shape[2], -1)
+        return scores.gather(-1, digits).sum(1).mean(0).softmax(-1)
+
+    def _quantiles_and_mean(
+        self, labels: ValueLabels, hidden: Tensor
+    ) -> tuple[Tensor, Tensor]:
+        by_estimator = self._head(hidden, slice(self._model.n_out, None))
+        centers = (labels.borders[:-1] + labels.borders[1:]) / 2
+        mean = (by_estimator.softmax(-1) * centers).sum(-1).mean(0)
+        # Upstream averages the estimators' means, but its quantiles are of their averaged
+        # logits.
+        logits = by_estimator.mean(0)
+        probabilities = logits.softmax(-1)
+        cumulative = probabilities.cumsum(-1)
+        levels = torch.tensor(QUANTILE_LEVELS).to(cumulative).expand(len(logits), -1)
+        bins = torch.searchsorted(cumulative, levels.contiguous())
+        bins = bins.clamp(max=logits.shape[-1] - 1)
+        below = F.pad(cumulative, (1, 0)).gather(-1, bins)
+        low, high = labels.borders[bins], labels.borders[bins + 1]
+        inside = (levels - below) / probabilities.gather(-1, bins)
+        return low + (high - low) * inside, mean
+
+
+def load(model_id: str) -> TabDPTBackend:
+    if model_id != MODEL_ID:
+        raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")
+    path = hf_hub_download(REPO, WEIGHTS, revision=REVISION)
+    with safe_open(path, framework="pt") as f:
+        config = json.loads(f.metadata()["cfg"])["model"]
+    # Without memory, since upstream's constructor draws initial weights from the global
+    # generator.
+    with torch.device("meta"):
+        model = TabDPTModel(
+            dropout=0.0,
+            enc_cell_dim=config["enc_cell_dim"],
+            n_out=config["max_num_classes"],
+            regression_bin_count=config["regression_bin_count"],
+            regression_bin_min=config["regression_bin_min"],
+            regression_bin_max=config["regression_bin_max"],
+            nhead=config["nhead"],
+            nhid=config["ff_dim"],
+            ninp=config["emsize"],
+            nlayers=config["nlayers"],
+            num_features=config["max_num_features"],
+            base_len=config["min_eval_context"],
+            max_len=config["max_eval_context"],
+            y_encoder_dim=config["y_encoder_dim"],
+            n_thinking_rows=config["n_thinking_rows"],
+            use_flash=False,
+        )
+    model.load_state_dict(load_file(path), assign=True)
+    store_by_column(model)
+    # The longest context the network's attention scale was made for; beyond it the scale
+    # stops growing.
+    return TabDPTBackend(model.eval(), max_context_rows=config["max_eval_context"])
+
+
+def _estimator_seeds(seed: int, estimators: int) -> list[int]:
+    if estimators == 1:
+        return [seed]
+    return np.random.SeedSequence(seed).generate_state(estimators).tolist()
+
+
+def _finite(encoded: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    if np.isinf(encoded).any():
+        raise InvalidRequestError("features hold infinite values")
+    return encoded
+
+
+def _fit_columns(
+    encoded: npt.NDArray[np.float64], max_inputs: int, seed: int
+) -> tuple[Columns, Tensor]:
+    means = cast(npt.NDArray[np.float64], SimpleImputer().fit(encoded).statistics_)
+    kept = np.flatnonzero(~np.isnan(means))
+    if not len(kept):
+        raise InvalidRequestError("every feature is null or too large in the context")
+    fill, scaler = means[kept], StandardScaler()
+    # Row-major, as upstream's callers pass it: numpy's rounding depends on the layout, and
+    # the principal components of a short or noisy table magnify it into other answers.
+    x = encoded.take(kept, axis=1)
+    x = scaler.fit_transform(np.where(np.isnan(x), fill, x))
+    inputs = torch.from_numpy(x).float()
+    projection = None
+    if len(kept) > max_inputs:
+        if not inputs.isfinite().all():
+            raise InvalidRequestError("a feature's values are too large to standardize")
+        projection = _principal_components(inputs, min(len(inputs), max_inputs), seed)
+        inputs = inputs @ projection
+    clip = _clip_bounds(inputs)
+    clipped = inputs.clip(*clip)
+    normalized, center, spread = normalize_data(clipped, return_mean_std=True)
+    columns = Columns(
+        kept=kept,
+        fill=fill,
+        mean=cast(npt.NDArray[np.float64], scaler.mean_),
+        scale=cast(npt.NDArray[np.float64], scaler.scale_),
+        projection=projection,
+        clip=clip,
+        center=center,
+        spread=spread,
+        clip_again=_clip_bounds(normalized),
+    )
+    return columns, columns.normalize(inputs)
+
+
+def _clip_bounds(x: Tensor) -> tuple[Tensor, Tensor]:
+    # The bounds of upstream's `clip_outliers`, which it computes and applies at once.
+    known = ~x.isnan()
+    mean = maskmean(x, known, dim=0)
+    inliers = known & (CLIP_SIGMAS * maskstd(x, known, dim=0) >= (x - mean).abs())
+    cutoff = CLIP_SIGMAS * maskstd(x, inliers, dim=0)
+    return mean - cutoff, mean + cutoff
+
+
+def _principal_components(x: Tensor, count: int, seed: int) -> Tensor:
+    # What `torch.pca_lowrank` computes. It draws from the global generator.
+    x = x - x.mean(dim=0, keepdim=True)
+    wide = x.shape[0] < x.shape[1]
+    if wide:
+        x = x.mT
+    generator = torch.Generator().manual_seed(seed)
+    start = torch.randn(x.shape[1], count, generator=generator)
+    basis = torch.linalg.qr(x @ start).Q
+    for _ in range(2):
+        basis = torch.linalg.qr(x.mT @ basis).Q
+        basis = torch.linalg.qr(x @ basis).Q
+    left, _, right = torch.linalg.svd(basis.mT @ x, full_matrices=False)
+    return basis @ left if wide else right.mT
+
+
+def _heads(layer: TransformerEncoderLayer, x: Tensor) -> Tensor:
+    return x.unflatten(-1, (layer.num_heads, layer.head_dim)).transpose(-2, -3)
+
+
+def _run_layer(
+    layer: TransformerEncoderLayer,
+    x: Tensor,
+    keys: Tensor,
+    values: Tensor,
+    scale: float,
+    checkpoint: Checkpoint | None = None,
+) -> Tensor:
+    q = layer.q_proj(layer.attn_norm(x))
+    gate = layer.q_gate(q).sigmoid()
+    q = layer.q_norm(_heads(layer, q))
+    if checkpoint is None:
+        read = F.scaled_dot_product_attention(q, keys, values, scale=scale)
+    else:
+        parts = []
+        heads = (t.split(BLOCK_HEADS, dim=1) for t in (q, keys, values))
+        for part in zip(*heads, strict=True):
+            parts.append(F.scaled_dot_product_attention(*part, scale=scale))
+            checkpoint()
+        read = torch.cat(parts, dim=1)
+    read = layer.out_proj((read.transpose(1, 2) * gate[..., None]).flatten(-2))
+    return x + (read + layer.ff(layer.ff_norm(x + read)))
+
+
+def _blocks(rows: int) -> Iterator[slice]:
+    return (slice(i, i + BLOCK_ROWS) for i in range(0, rows, BLOCK_ROWS))
+
+
+def _nbytes(held: object) -> int:
+    if isinstance(held, Tensor | np.ndarray):
+        return held.nbytes
+    if isinstance(held, tuple):
+        return sum(map(_nbytes, held))
+    if isinstance(held, Columns | ClassLabels | ValueLabels):
+        return sum(_nbytes(getattr(held, f.name)) for f in fields(held))
+    return 0
