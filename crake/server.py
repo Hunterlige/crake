@@ -193,7 +193,7 @@ class _Decoder(json.JSONDecoder):
         self.scan_once = scanner.py_make_scanner(self)
 
     def _parse_array(
-        self, text_and_start: tuple[str, int], _: object
+        self, text_and_start: tuple[str, int], *_: object
     ) -> tuple[list[Any], int]:
         text, start = text_and_start
         values: list[Any] = []
