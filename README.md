@@ -16,8 +16,8 @@ A fast inference engine for tabular foundation models, which predict from a tabl
   <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="#benchmarks">Details</a>.</i>
 </p>
 
-- ⚡️ 3x faster predictions than `sdm`, and 2.4x faster fits or better, with compiled loops on Apple silicon
-- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call
+- ⚡️ 3x faster predictions than `sdm`
+- 👥 9x the requests of `sdm` with 8 callers
 - 🎯 Same answers as the libraries the models run on, up to rounding
 - 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
 - 🐍 Installable via `pip`, with a scikit-learn client
@@ -28,8 +28,6 @@ A fast inference engine for tabular foundation models, which predict from a tabl
 ```bash
 pip install crake
 ```
-
-This includes the client, the server and every model but TabPFN, which needs `pip install "crake[tabpfn]"`. On macOS, that may also need `brew install libomp`.
 
 ## Quickstart
 
