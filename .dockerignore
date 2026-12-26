@@ -1,6 +1,7 @@
 # Only what the image is built from.
 *
 !crake
+!native/build_crake.py
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !README.md
