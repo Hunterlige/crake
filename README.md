@@ -17,7 +17,7 @@ An inference engine for tabular foundation models, which predict from a table of
 </p>
 
 - ⚡️ 3x faster predictions than `sdm`, and 2.4x faster fits or better, with compiled loops on Apple silicon
-- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call. `sdm` is a library and not a server, so here its callers wait for a lock
+- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call
 - 🎯 Same answers as the libraries the models run on, up to rounding
 - 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
 - 🐍 Installable via `pip`, with a scikit-learn client

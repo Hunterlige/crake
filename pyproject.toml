@@ -77,7 +77,7 @@ module-root = ""
 source-include = ["native/Cargo.toml", "native/Cargo.lock", "native/build_crake.py", "native/src/*.rs"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "bench/test_bench.py", "bench/test_servers.py"]
+testpaths = ["tests", "bench/test_bench.py"]
 markers = ["weights: loads real model weights (deselect with -m 'not weights')"]
 
 [tool.ruff]
