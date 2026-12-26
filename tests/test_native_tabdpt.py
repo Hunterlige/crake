@@ -1,7 +1,7 @@
 import parity
 import pytest
 
-pytest.importorskip("tabdpt")
+pytest.importorskip("huggingface_hub")
 
 from crake.api import Task
 from crake.models import tabdpt

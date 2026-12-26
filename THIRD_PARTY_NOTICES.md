@@ -8,7 +8,7 @@ Dependencies and model weights are not part of Crake. They are downloaded separa
 
 | Project | Adapted in | License |
 | --- | --- | --- |
-| [TabDPT](https://github.com/layer6ai-labs/TabDPT-inference) | `crake/models/tabdpt.py`, `native/src/tabdpt.rs` | Apache 2.0 |
+| [TabDPT](https://github.com/layer6ai-labs/TabDPT-inference) | `crake/models/tabdpt.py`, `crake/models/tabdpt_network.py`, `native/src/tabdpt.rs` | Apache 2.0 |
 | [SurvivalPFN](https://github.com/rgklab/SurvivalPFN) | `crake/models/survivalpfn.py`, `crake/survival.py`, `native/src/survivalpfn.rs` | Apache 2.0, one sentence differs |
 | [CausalPFN](https://github.com/vdblm/CausalPFN) | `crake/models/causalpfn.py`, `native/src/survivalpfn.rs` | CausalPFN License 1.0, below |
 | [TabPFN](https://github.com/PriorLabs/TabPFN) | `crake/models/tabpfn.py` | Apache 2.0 |
@@ -21,7 +21,7 @@ Dependencies and model weights are not part of Crake. They are downloaded separa
 
 © Copyright 2024-2026 The Toronto-Dominion Bank and/or its affiliates
 
-Adapted: the network's forward pass, split at its context cache; normalizing and clipping of the features; the order of features and classes in an ensemble; the regression head's mean and quantiles. `native/src/tabdpt.rs` has the layers in Rust.
+Adapted: the network's layers and its forward pass, split at its context cache; normalizing and clipping of the features; the order of features and classes in an ensemble; the regression head's mean and quantiles. `native/src/tabdpt.rs` has the layers in Rust.
 
 ## SurvivalPFN
 

@@ -1,4 +1,4 @@
-"""TabDPT 1.3 with its context cached: upstream's network and weights, our forward pass.
+"""TabDPT 1.3 with its context cached.
 
 The layers run compiled where `crake.native` can, and on PyTorch elsewhere.
 
@@ -14,8 +14,6 @@ own answer to a row changes with the rows beside it.
 
 # Adapted from TabDPT (Apache-2.0) and rewritten; see THIRD_PARTY_NOTICES.md.
 
-import json
-import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields
 from typing import cast
@@ -25,13 +23,8 @@ import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
-from safetensors import safe_open
-from safetensors.torch import load_file
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
-from tabdpt.model import TabDPTModel, TransformerEncoderLayer
-from tabdpt.utils import generate_random_permutation, maskmean, maskstd, normalize_data
 from torch import Tensor
 
 from crake.api import (
@@ -46,15 +39,14 @@ from crake.api import (
     Task,
 )
 from crake.backend import Checkpoint
+from crake.models import tabdpt_network
+from crake.models.tabdpt_network import Layer, TabDPTNetwork
 from crake.native import fit_units
 from crake.native import tabdpt as native
 from crake.tables import FeatureEncoder, classes_and_codes, floats
 from crake.weights import store_by_column
 
 MODEL_ID = "tabdpt-1.3"
-REPO = "Layer6/TabDPT"
-REVISION = "a5ca6e01c0fa09ec68c73e958e5199d1932abb3a"
-WEIGHTS = "tabdpt1_3.safetensors"
 
 # `ensemble_predict_proba` and `predict` upstream.
 DEFAULT_ESTIMATORS = 8
@@ -139,17 +131,17 @@ class TabDPTFitted:
 
 
 class TabDPTBackend:
-    def __init__(self, model: TabDPTModel, max_context_rows: int) -> None:
+    def __init__(self, model: TabDPTNetwork) -> None:
         self._model = model
-        self._layers = [
-            cast(TransformerEncoderLayer, layer) for layer in model.transformer_encoder
-        ]
+        self._layers = [cast(Layer, layer) for layer in model.transformer_encoder]
         self._loops = native.load(self._layers)
         self._info = ModelInfo(
             id=MODEL_ID,
             tasks=frozenset({Task.CLASSIFICATION, Task.REGRESSION}),
             default_num_estimators=DEFAULT_ESTIMATORS,
-            max_context_rows=max_context_rows,
+            # The longest that the network's attention scale was made for. Beyond it the
+            # scale stops growing.
+            max_context_rows=model.max_context_rows,
             max_features=MAX_FEATURES,
         )
 
@@ -172,24 +164,21 @@ class TabDPTBackend:
 
         encoder = FeatureEncoder.fit(spec)
         columns, inputs = _fit_columns(
-            _finite(encoder.encode(spec.rows)), self._model.num_features, spec.seed
+            _finite(encoder.encode(spec.rows)), self._model.features, spec.seed
         )
         checkpoint()
 
-        orders = torch.stack(
-            [generate_random_permutation(inputs.shape[1], seed) for seed in seeds]
-        )
+        orders = torch.stack([_random_order(inputs.shape[1], seed) for seed in seeds])
         passes = sum(len(target) for target in targets)
-        rows = self._model.n_thinking_rows + len(inputs)
+        rows = len(self._model.thinking_embed) + len(inputs)
         first = self._layers[0]
-        shape = (passes, first.num_heads, rows, first.head_dim)
-        by_channel = (passes, first.num_heads, first.head_dim, rows)
+        shape = (passes, first.heads, rows, first.channels)
+        by_channel = (passes, first.heads, first.channels, rows)
         keys = tuple(
             torch.empty(by_channel if self._loops else shape) for _ in self._layers
         )
         values = tuple(torch.empty(shape) for _ in self._layers)
-        beta = first.get_scale_param(rows, device=inputs.device, dtype=inputs.dtype)
-        scale = float(beta / math.sqrt(first.head_dim))
+        scale = first.scale(rows)
 
         done = 0
         for order, target in zip(orders, targets, strict=True):
@@ -243,12 +232,12 @@ class TabDPTBackend:
         count = len(classes)
         if count < 2:
             raise InvalidRequestError("the target needs at least two classes")
-        base, num_digits = self._model.n_out, 1
+        base, num_digits = self._model.classes, 1
         while base**num_digits < count:
             num_digits += 1
         # Upstream shuffles the classes only when it ensembles.
         shuffled = [
-            generate_random_permutation(count, seed).argsort()
+            _random_order(count, seed).argsort()
             if len(seeds) > 1
             else torch.arange(count)
             for seed in seeds
@@ -267,13 +256,8 @@ class TabDPTBackend:
             raise InvalidRequestError("regression needs at least two context rows")
         if not y.isfinite().all():
             raise InvalidRequestError("the target holds values that are not finite")
-        y, mean, std = normalize_data(y, return_mean_std=True)
-        model = self._model
-        bins = torch.linspace(
-            model.regression_bin_min,
-            model.regression_bin_max,
-            model.regression_bin_count + 1,
-        )
+        y, mean, std = _normalize(y)
+        bins = torch.linspace(*self._model.bin_range, self._model.bins + 1)
         borders = bins * std + mean
         if not borders.isfinite().all():
             raise InvalidRequestError(
@@ -285,7 +269,8 @@ class TabDPTBackend:
         # Upstream pads narrow tables with zeros, which add nothing to this product.
         encoder = self._model.encoder
         weight = encoder.weight[:, : inputs.shape[-1]]
-        return self._model.enc_norm(F.linear(inputs, weight, encoder.bias))
+        x = F.linear(inputs, weight, encoder.bias)
+        return F.layer_norm(x, x.shape[-1:])
 
     def _run_context(
         self,
@@ -298,7 +283,7 @@ class TabDPTBackend:
     ) -> None:
         # Writes one pass's keys and values, each [heads, rows, channels], in place.
         model = self._model
-        thinking = model.n_thinking_rows
+        thinking = len(model.thinking_embed)
         x = torch.cat([model.thinking_embed, embedded])
         cache = self._loops.cache(keys, values, scale) if self._loops else None
         for i, layer in enumerate(self._layers):
@@ -351,7 +336,7 @@ class TabDPTBackend:
     def _probabilities(self, labels: ClassLabels, hidden: Tensor) -> Tensor:
         estimators, num_digits, count = labels.digits.shape
         # Upstream ignores labels beyond the last class, but not beyond the last digit.
-        width = min(count, self._model.n_out)
+        width = min(count, self._model.classes)
         scores = self._head(hidden, slice(width)).log_softmax(-1)
         scores = scores.unflatten(0, (estimators, num_digits))
         digits = labels.digits[:, :, None].expand(-1, -1, scores.shape[2], -1)
@@ -360,7 +345,7 @@ class TabDPTBackend:
     def _quantiles_and_mean(
         self, labels: ValueLabels, hidden: Tensor
     ) -> tuple[Tensor, Tensor]:
-        by_estimator = self._head(hidden, slice(self._model.n_out, None))
+        by_estimator = self._head(hidden, slice(self._model.classes, None))
         centers = (labels.borders[:-1] + labels.borders[1:]) / 2
         mean = (by_estimator.softmax(-1) * centers).sum(-1).mean(0)
         # Upstream averages the estimators' means, but its quantiles are of their averaged
@@ -380,35 +365,9 @@ class TabDPTBackend:
 def load(model_id: str) -> TabDPTBackend:
     if model_id != MODEL_ID:
         raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")
-    path = hf_hub_download(REPO, WEIGHTS, revision=REVISION)
-    with safe_open(path, framework="pt") as f:
-        config = json.loads(f.metadata()["cfg"])["model"]
-    # Without memory, since upstream's constructor draws initial weights from the global
-    # generator.
-    with torch.device("meta"):
-        model = TabDPTModel(
-            dropout=0.0,
-            enc_cell_dim=config["enc_cell_dim"],
-            n_out=config["max_num_classes"],
-            regression_bin_count=config["regression_bin_count"],
-            regression_bin_min=config["regression_bin_min"],
-            regression_bin_max=config["regression_bin_max"],
-            nhead=config["nhead"],
-            nhid=config["ff_dim"],
-            ninp=config["emsize"],
-            nlayers=config["nlayers"],
-            num_features=config["max_num_features"],
-            base_len=config["min_eval_context"],
-            max_len=config["max_eval_context"],
-            y_encoder_dim=config["y_encoder_dim"],
-            n_thinking_rows=config["n_thinking_rows"],
-            use_flash=False,
-        )
-    model.load_state_dict(load_file(path), assign=True)
-    store_by_column(model)
-    # The longest context the network's attention scale was made for; beyond it the scale
-    # stops growing.
-    return TabDPTBackend(model.eval(), max_context_rows=config["max_eval_context"])
+    network = tabdpt_network.load()
+    store_by_column(network)
+    return TabDPTBackend(network)
 
 
 def _estimator_seeds(seed: int, estimators: int) -> list[int]:
@@ -444,7 +403,7 @@ def _fit_columns(
         inputs = inputs @ projection
     clip = _clip_bounds(inputs)
     clipped = inputs.clip(*clip)
-    normalized, center, spread = normalize_data(clipped, return_mean_std=True)
+    normalized, center, spread = _normalize(clipped)
     columns = Columns(
         kept=kept,
         fill=fill,
@@ -459,12 +418,34 @@ def _fit_columns(
     return columns, columns.normalize(inputs)
 
 
+def _random_order(count: int, seed: int) -> Tensor:
+    return torch.randperm(count, generator=torch.Generator().manual_seed(seed))
+
+
+def _mean(x: Tensor, mask: Tensor) -> Tensor:
+    """Of each column's masked rows, like `_std`."""
+    return x.where(mask, 0).sum(0, keepdim=True) / mask.sum(0, keepdim=True)
+
+
+def _std(x: Tensor, mask: Tensor) -> Tensor:
+    distances = (_mean(x, mask) - x).where(mask, 0)
+    count = mask.sum(0, keepdim=True)
+    return ((distances**2).sum(0, keepdim=True) / (count - 1)) ** 0.5
+
+
+def _normalize(x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """With the mean and the spread that it took."""
+    known = ~x.isnan()
+    mean, spread = _mean(x, known), _std(x, known) + 1e-6
+    return (x - mean) / spread, mean, spread
+
+
 def _clip_bounds(x: Tensor) -> tuple[Tensor, Tensor]:
     # The bounds of upstream's `clip_outliers`, which it computes and applies at once.
     known = ~x.isnan()
-    mean = maskmean(x, known, dim=0)
-    inliers = known & (CLIP_SIGMAS * maskstd(x, known, dim=0) >= (x - mean).abs())
-    cutoff = CLIP_SIGMAS * maskstd(x, inliers, dim=0)
+    mean = _mean(x, known)
+    inliers = known & (CLIP_SIGMAS * _std(x, known) >= (x - mean).abs())
+    cutoff = CLIP_SIGMAS * _std(x, inliers)
     return mean - cutoff, mean + cutoff
 
 
@@ -484,12 +465,12 @@ def _principal_components(x: Tensor, count: int, seed: int) -> Tensor:
     return basis @ left if wide else right.mT
 
 
-def _heads(layer: TransformerEncoderLayer, x: Tensor) -> Tensor:
-    return x.unflatten(-1, (layer.num_heads, layer.head_dim)).transpose(-2, -3)
+def _heads(layer: Layer, x: Tensor) -> Tensor:
+    return x.unflatten(-1, (layer.heads, layer.channels)).transpose(-2, -3)
 
 
 def _run_layer(
-    layer: TransformerEncoderLayer,
+    layer: Layer,
     x: Tensor,
     keys: Tensor,
     values: Tensor,

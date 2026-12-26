@@ -30,7 +30,7 @@ def test_only_the_layout_changes():
 @pytest.mark.weights
 @pytest.mark.parametrize("name", ["tabdpt-1.3", "survivalpfn-v0.1", "causalpfn-v0"])
 def test_loaded_models_store_weights_by_column(name):
-    pytest.importorskip(models.MODULES[name])
+    pytest.importorskip(f"crake.models.{models.MODULES[name]}")
     backend: Any = models.load(name)
     network = backend._model if name == "tabdpt-1.3" else backend._net
     assert linears(network)

@@ -29,7 +29,7 @@ An inference engine for tabular foundation models, which predict from a table of
 pip install "crake[server,client,kumo]"
 ```
 
-Each model family has its own extra, listed under [Models](#models). The `tabdpt` extra does not install on Python 3.15 yet. On macOS, the `tabpfn` extra may also need `brew install libomp`.
+Each model family has its own extra, listed under [Models](#models). On macOS, the `tabpfn` extra may also need `brew install libomp`.
 
 ## Quickstart
 

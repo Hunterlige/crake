@@ -5,9 +5,9 @@ import math
 from collections.abc import Sequence
 
 import torch
-from tabdpt.model import TransformerEncoderLayer
 from torch import Tensor
 
+from crake.models.tabdpt_network import Layer
 from crake.native import by_input, library, pointer, pointers, unsupported
 
 
@@ -57,14 +57,12 @@ class TabDPTLoops:
     """Per layer, a context's keys are [passes, heads, channels, rows] here, the transpose
     of PyTorch's, and its values [passes, heads, rows, channels]."""
 
-    def __init__(
-        self, loops: ctypes.CDLL, layers: Sequence[TransformerEncoderLayer]
-    ) -> None:
+    def __init__(self, loops: ctypes.CDLL, layers: Sequence[Layer]) -> None:
         self._predict = loops.tabdpt_predict_rows
         self._fit = loops.tabdpt_fit_rows
         self._predict.restype = self._fit.restype = None
         first = layers[0]
-        self._width, self._heads = first.embed_dim, first.num_heads
+        self._width, self._heads = first.width, first.heads
         ff = first.ff.down.in_features
         self._label = first.v_proj.in_features - self._width
         d, head = self._width, self._width // self._heads
@@ -154,10 +152,10 @@ class TabDPTLoops:
         )
 
 
-def load(layers: Sequence[TransformerEncoderLayer]) -> TabDPTLoops | None:
+def load(layers: Sequence[Layer]) -> TabDPTLoops | None:
     if (loops := library()) is None:
         return None
     first = layers[0]
-    if first.embed_dim % (16 * first.num_heads) or first.ff.down.in_features % 4:
+    if first.width % (16 * first.heads) or first.ff.down.in_features % 4:
         return unsupported("TabDPT", "its heads aren't multiples of 16 channels wide")
     return TabDPTLoops(loops, layers)
