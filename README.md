@@ -6,7 +6,7 @@
 
 # Crake
 
-An inference engine for tabular foundation models, which predict from a table of labeled rows without training on it. Crake processes that table once, keeps the result in memory, and answers later questions from it. It aims to be for these models what vLLM is for language models.
+A fast inference engine for tabular foundation models, which predict from a table of labeled rows without training on it.
 
 <p align="center">
   <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 3.0 to 3.8 times faster than sdm, fits 2.4 to 2.9 times faster, and serves 8 callers 9 to 10 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
