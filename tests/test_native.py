@@ -1,21 +1,15 @@
 import importlib
 import logging
 import os
+from functools import partial
 from pathlib import Path
-from typing import Any
 
 import pytest
 
 torch = pytest.importorskip("torch")
-pytest.importorskip("sdm")
-
-from sdm.cache import Cache, KVCacheEntry
-from sdm.models.kumo.tabular.block import KumoTabularTransformerBlock
-from sdm.models.tabiclv2.block import TabICLv2TransformerBlock
-from sdm.nn import GatedLogScale, LogScale
 
 from crake import native
-from crake.native import tabicl
+from crake.models.blocks import Block, GatedLogScale, LogScale, QASSMax
 from crake.native.sdm import BlockWeights
 
 SOURCES = Path(__file__).parents[1] / "native/src"
@@ -97,35 +91,36 @@ def test_only_what_rust_expects_gets_a_pointer():
 
 
 def kumo_block(scaling):
-    return KumoTabularTransformerBlock(128, 4, query_scaling=scaling)
+    return Block(
+        128, 4, torch.nn.RMSNorm, context_norm=True, scaling=scaling, head_norm=True
+    )
+
+
+def tabicl_block(scaling, *, bias):
+    norm = partial(torch.nn.LayerNorm, bias=bias)
+    return Block(128, 8, norm, context_norm=False, scaling=scaling)
 
 
 BLOCKS = {
     "kumo column": lambda: kumo_block(None),
-    "kumo row": lambda: kumo_block(GatedLogScale(32, 4, 64)),
+    "kumo row": lambda: kumo_block(GatedLogScale(32, 4)),
     "kumo context": lambda: kumo_block(LogScale(4)),
-    "tabicl column": lambda: TabICLv2TransformerBlock(
-        128, 8, norm_bias=True, qassmax=False
-    ),
-    "tabicl context": lambda: TabICLv2TransformerBlock(
-        128, 8, norm_bias=False, qassmax=True
-    ),
+    "tabicl column": lambda: tabicl_block(None, bias=True),
+    "tabicl context": lambda: tabicl_block(QASSMax(16, 8), bias=False),
 }
 
 
 @compiled_only
 @pytest.mark.parametrize("name", BLOCKS)
 @torch.inference_mode()
-def test_an_sdm_block_equals_sdms(name):
+def test_a_compiled_block_equals_pytorch(name):
     generator = torch.Generator().manual_seed(0)
     block = BLOCKS[name]()
     for parameter in block.parameters():
         parameter.normal_(std=0.2, generator=generator)
     context, x = (torch.randn(n, 128, generator=generator) for n in (77, 45))
-    expected, entry = block(x, context, return_key_value=True)
-    assert isinstance(entry, KVCacheEntry)
-    keys: Any = entry.key
-    values: Any = entry.value
+    keys, values = stored = block.store(context)
+    expected = block(x, stored, lambda: None)
     # Of [rows, heads, channels], the loops keep keys as [heads, channels, rows] and values
     # as [heads, rows, channels].
     expected_keys = keys.movedim(-3, -1).contiguous()
@@ -161,42 +156,6 @@ def test_an_sdm_block_equals_sdms(name):
                 size(threads),
             )
             torch.testing.assert_close(out, expected[:rows], atol=1e-5, rtol=1e-5)
-
-
-class Network(torch.nn.Module):
-    def forward(self, x, y, *, cache=None):
-        return x + 1
-
-
-class Loops:
-    def __init__(self, runs):
-        self.runs = runs
-
-    def fit(self, *, cache, checkpoint, x, y):
-        checkpoint()
-        return x + 10 if self.runs else None
-
-    def predict(self, *, cache, x):
-        return x + 100 if self.runs else None
-
-
-@pytest.mark.parametrize("runs", [True, False])
-def test_loops_take_the_place_of_a_networks_forward(monkeypatch, runs):
-    network, calls = Network(), []
-    monkeypatch.setattr(tabicl, "load", lambda _: Loops(runs))
-    assert tabicl.install(network, lambda: calls.append(None))
-    x, cache = torch.zeros(1), Cache()
-    assert network.forward(x=x, y=x) == 1
-    assert network.forward(x, x, cache=cache) == (10 if runs else 1)
-    assert network.forward(x=x, y=x, cache=cache.freeze()) == (100 if runs else 1)
-    assert len(calls) == 1
-
-
-def test_a_network_without_loops_is_left_alone(monkeypatch):
-    network = Network()
-    monkeypatch.setattr(tabicl, "load", lambda _: None)
-    assert not tabicl.install(network, lambda: None)
-    assert network.forward(torch.zeros(1), None) == 1
 
 
 def test_the_package_builds_without_a_library_elsewhere(monkeypatch, tmp_path):

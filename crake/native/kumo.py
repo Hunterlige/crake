@@ -6,14 +6,18 @@ import ctypes
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import numpy.typing as npt
 import torch
 from torch import Tensor
+from torch.nn import Linear, Module
 
 from crake.backend import Checkpoint
+from crake.models.blocks import InducedBlock, embed_labels, turns
+from crake.models.kumo_network import KumoNetwork
+from crake.models.recipe import Power, Rank, Recipe, Robust, Steps
 from crake.native import (
     by_input,
     fit_units,
@@ -23,8 +27,10 @@ from crake.native import (
     units,
     unsupported,
 )
-from crake.native.sdm import Block, BlockWeights, blocks, rotation
+from crake.native.sdm import Block, BlockWeights, blocks
 
+_WARPS = (type(None), Power, Robust, Rank)
+"""As Rust numbers them."""
 _READOUTS = 4
 _GROUP = 3
 _FREQUENCIES = 32
@@ -123,7 +129,7 @@ class Column(ctypes.Structure):
 
 
 @dataclass(frozen=True)
-class Recipe:
+class Columns:
     """The columns of every estimator, one estimator after another."""
 
     columns: "ctypes.Array[Column]"
@@ -135,6 +141,58 @@ class Recipe:
     @property
     def nbytes(self) -> int:
         return ctypes.sizeof(self.columns) + sum(t.nbytes for t in self.tables)
+
+    @classmethod
+    def of(cls, recipe: Recipe, features: int) -> Self:
+        """For the matrices of `FeatureEncoder`, which have so many features."""
+        assert recipe.signs is not None
+        tables: list[Tensor] = []
+        # Per way to warp the numbers, the columns of all parts.
+        made = [
+            [c for part in recipe.parts for c in _columns(part, i, tables)]
+            for i in range(len(recipe.parts[0].warps))
+        ]
+        columns = []
+        signs = recipe.signs[:, 0].tolist()
+        for i, order in enumerate(recipe.orders.tolist()):
+            for position, sign in zip(order, signs[i], strict=True):
+                column = made[i % len(made)][position]
+                columns.append(Column(**column, sign=sign))
+        return cls((Column * len(columns))(*columns), len(signs), features, tables)
+
+
+def _columns(part: Steps, warped: int, tables: list[Tensor]) -> list[dict[str, Any]]:
+    warp = part.warps[warped]
+    values = {
+        "mean": part.mean,
+        "scale": part.scale,
+        "lower": part.lower[warped],
+        "upper": part.upper[warped],
+    }
+    match warp:
+        case Power():
+            values |= {"power": warp.lambdas}
+            values |= {"warp_mean": warp.mean, "warp_scale": warp.scale}
+        case Robust():
+            values |= {"warp_mean": warp.median, "warp_scale": warp.scale}
+        case Rank():
+            tables += [warp.knots, warp.ranks]
+    numbers = {name: tensor[0].tolist() for name, tensor in values.items()}
+    numbers["feature"] = part.columns.features.tolist()
+    numbers["absent"] = part.columns.missing.tolist()
+    columns = [
+        dict(zip(numbers, each, strict=True), warp=_WARPS.index(type(warp)))
+        for each in zip(*numbers.values(), strict=True)
+    ]
+    if isinstance(warp, Rank):
+        for column, knots, ranks in zip(columns, warp.knots, warp.ranks, strict=True):
+            column |= {"knots": knots.data_ptr(), "ranks": ranks.data_ptr()}
+            column["knot_count"] = len(knots)
+    counts = part.columns.counts.double()
+    tables.append(counts)
+    for column, table in zip(columns, counts, strict=False):
+        column |= {"counts": table.data_ptr(), "categories": int(column["absent"])}
+    return columns
 
 
 @dataclass(frozen=True)
@@ -195,10 +253,10 @@ class Context:
 
 
 class KumoLoops:
-    """One of the networks of sdm's `KumoTabular`, for classes or for quantiles. It keeps
+    """Kumo-Tabular's network, for classes or for quantiles. It keeps
     none of the modules' parameters that it stores in another layout."""
 
-    def __init__(self, loops: ctypes.CDLL, network: Any) -> None:
+    def __init__(self, loops: ctypes.CDLL, network: KumoNetwork) -> None:
         self._loops = loops
         for name in (
             "predict_rows",
@@ -215,22 +273,22 @@ class KumoLoops:
         self._column = [BlockWeights(b.output_block) for b in embedding.col_blocks]
         self._token = [BlockWeights(b) for b in embedding.row_blocks]
         self._row = [BlockWeights(b) for b in reading.layers]
-        self._first_row_block = embedding.row_blocks[0]
-        self._cell_label = embedding.y_emb or embedding.y_lin
-        self._row_label = reading.y_emb or reading.y_lin
-        self._numbers = embedding.y_emb is None
+        self._inv_freq = embedding.inv_freq
+        self._cell_label, self._row_label = embedding.labels, reading.labels
 
-        width, row_width = embedding.channels, reading.layers[0].attn.q_dim
+        width, row_width = embedding.channels, self._row[0].width
         self._width, self._row_width = width, row_width
-        self._heads = embedding.row_blocks[0].attn.num_query_heads
-        self._row_heads = reading.layers[0].attn.num_query_heads
-        self._stored_heads = reading.kv_heads or self._row_heads
-        self.outputs = reading.head[2].out_features
+        self._heads = self._token[0].heads
+        self._row_heads = self._row[0].heads
+        self._stored_heads = reading.stored_heads
+        up, down = reading.head[0], reading.head[2]
+        assert isinstance(up, Linear) and isinstance(down, Linear)
+        self.outputs = down.out_features
         waves, wide = 2 * _FREQUENCIES, 2 * row_width
-        self._points = [b.inducing_points.detach() for b in embedding.col_blocks]
+        self._points = [_points(b) for b in embedding.col_blocks]
         points = len(self._points[0])
         project = network.row_project
-        projects = isinstance(project, torch.nn.Linear)
+        projects = isinstance(project, Linear)
         lins = (cells.num_lin, cells.cat_lin)
         # Kept, since Rust holds only their addresses.
         self._weights: dict[str, tuple[Tensor, tuple[int, ...]]] = {
@@ -238,10 +296,10 @@ class KumoLoops:
             "readouts": (embedding.readout_token, (_READOUTS, width)),
             "gain": (embedding.norm.weight, (width,)),
             "head_gain": (reading.norm.weight, (row_width,)),
-            "head_up": (by_input(reading.head[0].weight), (row_width, wide)),
-            "head_up_bias": (reading.head[0].bias, (wide,)),
-            "head_down": (by_input(reading.head[2].weight), (wide, self.outputs)),
-            "head_down_bias": (reading.head[2].bias, (self.outputs,)),
+            "head_up": (by_input(up.weight), (row_width, wide)),
+            "head_up_bias": (up.bias, (wide,)),
+            "head_down": (by_input(down.weight), (wide, self.outputs)),
+            "head_down_bias": (down.bias, (self.outputs,)),
         }
         if projects:
             joined = _READOUTS * width
@@ -269,8 +327,10 @@ class KumoLoops:
             **{name: pointer(t, *shape) for name, (t, shape) in self._weights.items()},
         )
 
-    def context(self, passes: int, rows: int, columns: int) -> Context:
-        """An empty one, for `fit` to fill pass by pass."""
+    def prepare(self, recipe: Recipe, features: int) -> Columns:
+        return Columns.of(recipe, features)
+
+    def _empty(self, passes: int, rows: int, columns: int) -> Context:
         points, channels = self._net.points, self._width // self._heads
         cells = (passes, columns, self._heads)
         row_channels = self._row_width // self._row_heads
@@ -282,7 +342,7 @@ class KumoLoops:
             blocks(self._token, tokens),
             blocks(self._row, rows),
         ]
-        cos, sin = rotation(self._first_row_block, tokens)
+        cos, sin = (t[:, 0] for t in turns(self._inv_freq, tokens))
         return Context(
             column_keys=_empty(self._net.layers, *cells, channels, points),
             column_values=_empty(self._net.layers, *cells, points, channels),
@@ -296,15 +356,13 @@ class KumoLoops:
         )
 
     def fit(
-        self,
-        context: Context,
-        members: Sequence[tuple[Tensor, Tensor, Tensor]],
-        checkpoint: Checkpoint,
-    ) -> None:
-        """Fill `context` with one pass per member: prepared rows [rows, columns], labels
-        [rows], which are classes or numbers, and which columns are categorical."""
+        self, passes: Sequence[tuple[Tensor, Tensor, Tensor]], checkpoint: Checkpoint
+    ) -> Context:
+        """Each pass has prepared rows [rows, columns], labels [rows], which are classes or
+        numbers, and which columns are categorical."""
         net = ctypes.byref(self._net)
-        rows, columns = members[0][0].shape
+        rows, columns = passes[0][0].shape
+        context = self._empty(len(passes), rows, columns)
         heads, channels = self._heads, self._width // self._heads
         row_channels = self._row_width // self._row_heads
         tokens = torch.empty(rows, _READOUTS + columns, self._width)
@@ -323,7 +381,7 @@ class KumoLoops:
             for _ in range(2 if some_heads else 0)
         ]
 
-        for i, (x, y, categorical) in enumerate(members):
+        for i, (x, y, categorical) in enumerate(passes):
             context.categorical[i] = categorical
             context.means[i] = x.nanmean(dim=0).nan_to_num_(0.0)
             stored = [
@@ -333,8 +391,8 @@ class KumoLoops:
             layers = [
                 whole[j % 2] if some_heads else kept for j, kept in enumerate(stored)
             ]
-            labels = y[:, None] if self._numbers else y
-            cell_labels, row_labels = self._cell_label(labels), self._row_label(labels)
+            cell_labels = embed_labels(self._cell_label, y)
+            row_labels = embed_labels(self._row_label, y)
             cache = context.struct(slice(i, i + 1))
             fit = _Fit(
                 x=pointer(x, rows, columns),
@@ -375,9 +433,10 @@ class KumoLoops:
                 if some_heads:
                     for kept, full in zip(stored[layer], layers[layer], strict=True):
                         kept.copy_(full[: self._stored_heads])
+        return context
 
     def predict(
-        self, context: Context, recipe: Recipe, x: npt.NDArray[np.float64]
+        self, context: Context, recipe: Columns, x: npt.NDArray[np.float64]
     ) -> Tensor:
         """The network's outputs [passes, rows, outputs] for query rows x [rows, features]:
         numbers, and categories as codes."""
@@ -403,6 +462,11 @@ class KumoLoops:
         return out
 
 
+def _points(block: Module) -> Tensor:
+    assert isinstance(block, InducedBlock)
+    return block.inducing_points.detach()
+
+
 def _empty(layers: int, *shape: int) -> list[Tensor]:
     return [torch.empty(shape) for _ in range(layers)]
 
@@ -420,8 +484,8 @@ def _run(
         step(*structs, _size(layer), first, count, _size(torch.get_num_threads()))
 
 
-def load(network: Any) -> KumoLoops | None:
-    """The loops for sdm's `_KumoTabular`, or None to run it on PyTorch."""
+def load(network: KumoNetwork) -> KumoLoops | None:
+    """The loops, or None to run it on PyTorch."""
     if (loops := library()) is None:
         return None
     try:

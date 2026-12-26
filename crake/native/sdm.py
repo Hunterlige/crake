@@ -1,21 +1,17 @@
-"""The block of sdm that Kumo-Tabular and TabICL share: `native/src/sdm.rs`, whose struct
-this mirrors. `kumo.py` and `tabicl.py` have the two networks.
+"""`crake.models.blocks` in Rust, the transformer block of sdm that Kumo-Tabular and TabICL
+share: `native/src/sdm.rs`, whose struct this mirrors. `kumo.py` and `tabicl.py` have the
+two networks.
 """
 
 import ctypes
 from collections.abc import Sequence
 
 import torch
-from sdm.nn import (
-    GatedLogScale,
-    LogScale,
-    QASSMax,
-    RMSNorm,
-    RotaryEmbedding,
-    TransformerBlock,
-)
 from torch import Tensor
+from torch.nn import Module
 
+from crake.models import blocks as pytorch
+from crake.models.blocks import GatedLogScale, LogScale, QASSMax
 from crake.native import by_input, pointer
 
 _GATE = 64
@@ -58,27 +54,28 @@ class Block(ctypes.Structure):
 
 
 class BlockWeights:
-    """An sdm block's weights as Rust reads them, without the query scaling, whose constant
+    """A block's weights as Rust reads them, without the query scaling, whose constant
     part depends on how many rows the queries read: `scaled` adds that."""
 
-    def __init__(self, block: TransformerBlock) -> None:
+    def __init__(self, block: Module | Tensor) -> None:
+        assert isinstance(block, pytorch.Block)
         attention, norm, ff = block.attn, block.query_norm, block.mlp
-        width, channels = attention.q_dim, attention.head_dim
-        stored = attention.kv_dim
-        if width % (16 * attention.num_query_heads):
+        read_norm = block.key_value_norm or norm
+        width, heads = attention.channels, attention.heads
+        self.width, self.heads = width, heads
+        if width % (16 * heads):
             raise ValueError("the kernels need heads of a multiple of 16 channels")
-        assert isinstance(ff, torch.nn.Sequential)
         self._scaling = attention.query_scaling
         weight, bias = attention.qkv_lin.weight, attention.qkv_lin.bias
         fields: dict[str, tuple[Tensor | None, tuple[int, ...]]] = {
             "q_gain": (_weight(norm), (width,)),
             "q_bias": (_bias(norm), (width,)),
-            "kv_gain": (_weight(block.key_value_norm), (width,)),
-            "kv_bias": (_bias(block.key_value_norm), (width,)),
+            "kv_gain": (_weight(read_norm), (width,)),
+            "kv_bias": (_bias(read_norm), (width,)),
             "q_proj": (by_input(weight[:width]), (width, width)),
             "q_proj_bias": (bias[:width], (width,)),
-            "kv_proj": (by_input(weight[width:]), (width, 2 * stored)),
-            "kv_proj_bias": (bias[width:], (2 * stored,)),
+            "kv_proj": (by_input(weight[width:]), (width, 2 * width)),
+            "kv_proj_bias": (bias[width:], (2 * width,)),
             **_linear("out_proj", attention.out_lin, width, width),
             "ff_gain": (_weight(ff[0]), (width,)),
             "ff_bias": (_bias(ff[0]), (width,)),
@@ -87,8 +84,8 @@ class BlockWeights:
         }
         if isinstance(self._scaling, QASSMax | GatedLogScale):
             gate = self._scaling.gate
-            fields |= _linear("gate_up", gate[0], channels, _GATE)
-            fields |= _linear("gate_down", gate[2], _GATE, channels)
+            fields |= _linear("gate_up", gate[0], width // heads, _GATE)
+            fields |= _linear("gate_down", gate[2], _GATE, width // heads)
         # Kept, since Rust holds only their addresses.
         self._tensors = fields
         self._block = Block(
@@ -97,9 +94,9 @@ class BlockWeights:
                 for name, (tensor, shape) in fields.items()
             },
             width=width,
-            heads=attention.num_query_heads,
-            stored_heads=attention.num_key_value_heads,
-            rms=isinstance(norm, RMSNorm),
+            heads=heads,
+            stored_heads=heads,
+            rms=isinstance(norm, torch.nn.RMSNorm),
         )
 
     def scaled(self, rows: int) -> tuple[Block, Tensor | None]:
@@ -121,30 +118,17 @@ class BlockWeights:
         return copy, factor
 
 
-def rotation(block: TransformerBlock, tokens: int) -> tuple[Tensor, Tensor]:
-    """Cosines and sines [tokens, channels / 2] by which the block turns its tokens."""
-    transform = block.attn.query_transform
-    assert transform is not None
-    rope = next(m for m in transform.modules() if isinstance(m, RotaryEmbedding))
-    if rope.layout != "split_half" or rope.rotary_channels != rope.channels:
-        raise ValueError(
-            "the kernels turn all channels, the first half with the second"
-        )
-    angles = torch.arange(tokens).float()[:, None] * rope.inv_freq.detach()
-    return angles.cos(), angles.sin()
-
-
-def _weight(norm: torch.nn.Module | None) -> Tensor:
-    assert norm is not None and isinstance(norm.weight, Tensor)
+def _weight(norm: Module) -> Tensor:
+    assert isinstance(norm.weight, Tensor)
     return norm.weight
 
 
-def _bias(norm: torch.nn.Module | None) -> Tensor | None:
+def _bias(norm: Module) -> Tensor | None:
     return getattr(norm, "bias", None)
 
 
 def _linear(
-    name: str, layer: torch.nn.Module, inputs: int, outputs: int
+    name: str, layer: Module, inputs: int, outputs: int
 ) -> dict[str, tuple[Tensor | None, tuple[int, ...]]]:
     assert isinstance(layer, torch.nn.Linear)
     return {

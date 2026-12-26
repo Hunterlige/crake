@@ -12,8 +12,8 @@ Dependencies and model weights are not part of Crake. They are downloaded separa
 | [SurvivalPFN](https://github.com/rgklab/SurvivalPFN) | `crake/models/survivalpfn.py`, `crake/survival.py`, `native/src/survivalpfn.rs` | Apache 2.0, one sentence differs |
 | [CausalPFN](https://github.com/vdblm/CausalPFN) | `crake/models/causalpfn.py`, `native/src/survivalpfn.rs` | CausalPFN License 1.0, below |
 | [TabPFN](https://github.com/PriorLabs/TabPFN) | `crake/models/tabpfn.py` | Apache 2.0 |
-| [structured-data-models](https://github.com/NVIDIA/structured-data-models) | `crake/models/sdm.py`, `crake/models/kumo.py`, `crake/models/tabicl_recipe.py`, `native/src/sdm.rs`, `native/src/kumo.rs`, `native/src/kumo_recipe.rs`, `native/src/tabicl.rs` | Apache 2.0 |
-| [TabICL](https://github.com/soda-inria/tabicl), through structured-data-models | `crake/models/tabicl_recipe.py`, `native/src/tabicl.rs` | BSD 3-Clause, below |
+| [structured-data-models](https://github.com/NVIDIA/structured-data-models) | `crake/models/blocks.py`, `crake/models/recipe.py`, `crake/models/kumo.py`, `crake/models/kumo_network.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/sdm.rs`, `native/src/kumo.rs`, `native/src/kumo_recipe.rs`, `native/src/tabicl.rs` | Apache 2.0 |
+| [TabICL](https://github.com/soda-inria/tabicl), through structured-data-models | `crake/models/blocks.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/tabicl.rs` | BSD 3-Clause, below |
 | [PyTorch](https://github.com/pytorch/pytorch) | `crake/models/tabdpt.py` | BSD 3-Clause, below |
 | [Cephes](https://www.netlib.org/cephes/) | `native/src/kernels.rs`, `native/src/kumo_recipe.rs` | Free use, below |
 
@@ -232,11 +232,13 @@ This is the license of the `tabpfn` package. The weights of TabPFN-3.5 have anot
 
 Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-Adapted: the layout of the context cache, which Crake rebuilds to hold all estimators in one batch; in Rust, the networks of Kumo-Tabular and TabICLv2 and the transformer block they share; the preparation of query rows by both models' recipes.
+Adapted: the networks of Kumo-Tabular and TabICLv2 and the transformer block they share, on PyTorch and in Rust; how both models' recipes prepare a context and its queries, and turn outputs into answers; the names of the weights.
+
+Two parts of it are themselves adapted from other projects under the Apache License 2.0: Kumo-Tabular's embedding of cells from [TabFM](https://github.com/google-research/tabfm) (Copyright 2026 Google LLC), and the output codes for many classes from [TabPFN Extensions](https://github.com/PriorLabs/tabpfn-extensions) (Copyright 2025 Prior Labs GmbH).
 
 ## TabICL
 
-Adapted from the TabICLv2 in structured-data-models, which is derived from this project: the network and the preparation of query rows.
+Adapted from the TabICLv2 in structured-data-models, which is derived from this project: the network, the names of its weights and the preparation of rows.
 
 ```text
 BSD 3-Clause License

@@ -1,6 +1,6 @@
 """The engine's public API: what callers may ask for and what they are promised.
 
-Interfaces and value types only; no torch and no sdm. `API.md` holds the HTTP mapping.
+Interfaces and value types only; no torch and no models. `API.md` holds the HTTP mapping.
 """
 
 import enum

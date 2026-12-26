@@ -2,10 +2,10 @@ import parity
 import pyarrow as pa
 import pytest
 
-pytest.importorskip("sdm")
+pytest.importorskip("huggingface_hub")
 
 from crake.api import ColumnType, ContextSpec, Task
-from crake.models import sdm
+from crake.models import tabicl
 
 pytestmark = pytest.mark.weights
 MODEL = "tabicl-v2"
@@ -13,7 +13,7 @@ MODEL = "tabicl-v2"
 
 @pytest.fixture(scope="module")
 def paths():
-    return parity.load_paths(lambda: sdm.load(MODEL))
+    return parity.load_paths(lambda: tabicl.load(MODEL))
 
 
 # 6 features, or 30 in the real table, and 4 more tokens. A block has 32 context rows.

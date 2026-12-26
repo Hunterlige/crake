@@ -26,10 +26,10 @@ An inference engine for tabular foundation models, which predict from a table of
 ## Installation
 
 ```bash
-pip install "crake[server,client,sdm]"
+pip install "crake[server,client,kumo]"
 ```
 
-Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL. The `tabdpt` extra does not install on Python 3.15 yet. On macOS, the `tabpfn` extra may also need `brew install libomp`.
+Each model family has its own extra, listed under [Models](#models). The `tabdpt` extra does not install on Python 3.15 yet. On macOS, the `tabpfn` extra may also need `brew install libomp`.
 
 ## Quickstart
 
@@ -64,8 +64,8 @@ The server has no authentication, and listens on localhost only. Before others m
 
 | Model | Tasks | Labeled rows, at most | Features, at most | Extra | License of the weights |
 | --- | --- | ---: | ---: | --- | --- |
-| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | `sdm` | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
-| `tabicl-v2` | classification, regression | 100,000 | 2,000 | `sdm` | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
+| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | `kumo` | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
+| `tabicl-v2` | classification, regression | 100,000 | 2,000 | `tabicl` | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
 | `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | `tabdpt` | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
 | `survivalpfn-v0.1` | survival | 50,000 | 1,000 | `survivalpfn` | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
 | `causalpfn-v0` | treatment effect | 4,096 | 99 | `causalpfn` | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |

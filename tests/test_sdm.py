@@ -1,15 +1,20 @@
-import copy
+"""Kumo-Tabular and TabICL with their weights, against sdm. `test_sdm_steps.py` compares the
+steps in between without them."""
+
 import io
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from typing import Any
 from unittest.mock import Mock
 
 import numpy as np
+import parity
 import pyarrow as pa
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("sdm")
+
 from sdm import TableTensor
 from sdm.models import ICLModel, KumoTabular, TabICLv2
 
@@ -22,7 +27,10 @@ from crake.api import (
     Task,
     TooLargeError,
 )
-from crake.models import sdm
+from crake.backend import Backend
+from crake.models import load
+from crake.models.kumo_network import KumoNetwork
+from crake.models.tabicl_network import TabICLNetwork
 
 pytestmark = pytest.mark.weights
 
@@ -41,16 +49,18 @@ def two_threads():
     torch.set_num_threads(before)
 
 
-@pytest.fixture(scope="module")
-def loaded():
-    backends: dict[str, sdm.SdmBackend] = {}
+@pytest.fixture(scope="module", params=["compiled", "PyTorch"])
+def loaded(request):
+    backends: dict[str, Backend[Any]] = {}
 
-    def load(model_id: str) -> sdm.SdmBackend:
+    def get(model_id: str) -> Backend[Any]:
         if model_id not in backends:
-            backends[model_id] = sdm.load(model_id)
+            backends[model_id] = parity.load_path(
+                lambda: load(model_id), compiled=request.param == "compiled"
+            )
         return backends[model_id]
 
-    return load
+    return get
 
 
 @pytest.fixture(scope="module")
@@ -122,10 +132,11 @@ def reference(model: ICLModel, context: ContextSpec, query: pa.Table) -> np.ndar
     return np.stack([out.column(name).to_numpy() for name in names], axis=1)
 
 
-def answer(backend: sdm.SdmBackend, fitted: sdm.SdmContext, rows: pa.Table):
+def answer(backend: Backend[Any], fitted: Any, rows: pa.Table) -> np.ndarray:
     result = backend.predict(fitted, rows)
     if isinstance(result, RegressionResult):
         return result.values
+    assert isinstance(result, ClassificationResult)
     return result.probabilities
 
 
@@ -153,46 +164,6 @@ def test_answers_are_those_of_sdm(loaded, plain, model, target, estimators):
     assert_same(answer(loaded(model), fitted, QUERY.slice(3, 1)), expected[3:4])
 
 
-@pytest.mark.parametrize("estimators", [1, 5])
-@pytest.mark.parametrize("target", ["label", "value"])
-def test_tabicl_inputs_are_those_of_sdm(loaded, monkeypatch, target, estimators):
-    rows, query = table(300, 0), table(40, 1, cities=("oslo", "rome", "atlantis"))
-    extremes = [np.inf, -np.inf, 1e300, -1e300, 1e36, 1e-30, 1e5, -1e5, 5.0, np.nan]
-    x = rows["x"].to_numpy().copy()
-    x[:4] = np.inf, -np.inf, 1e30, np.nan
-    # Barely varies, so its power transform is so steep that other numbers overflow.
-    near = 1e-9 * (np.arange(300) % 3 == 0)
-    empty = pa.nulls(300, pa.float64())
-    rows = rows.set_column(rows.column_names.index("x"), "x", pa.array(x))
-    rows = rows.append_column("near", pa.array(near)).append_column("empty", empty)
-    for name in ("x", "z", "gaps", "near", "same", "empty"):
-        values = np.resize(extremes, 40)
-        if name in query.column_names:
-            query = query.drop_columns(name)
-        query = query.append_column(name, pa.array(values))
-    features = FEATURES | {"near": NUM, "empty": NUM}
-    context = spec(
-        "tabicl-v2", target, rows=rows, features=features, num_estimators=estimators
-    )
-    backend = loaded("tabicl-v2")
-    fitted = backend.fit(context, nothing)
-    task = "regression" if target == "value" else "classification"
-    network = backend._model.models[task]
-    forward, read = network.forward, []
-
-    def spy(*args, **inputs):
-        read.append(args[0] if args else inputs["x"])
-        return forward(*args, **inputs)
-
-    monkeypatch.setattr(network, "forward", spy)
-    assert fitted.recipe is not None
-    answer(backend, fitted, query)
-    answer(backend, replace(fitted, recipe=None), query)
-    ours, expected = read
-    # sdm makes an infinity NaN if its column had some in the context too.
-    torch.testing.assert_close(ours, expected, rtol=0, atol=0, equal_nan=True)
-
-
 @pytest.mark.parametrize("estimators", [1, 2])
 @pytest.mark.parametrize("model", SMALL)
 def test_more_classes_than_the_network_has(loaded, plain, model, estimators):
@@ -205,7 +176,7 @@ def test_more_classes_than_the_network_has(loaded, plain, model, estimators):
 @pytest.mark.parametrize("size", ["medium", "large"])
 def test_larger_sizes(size):
     model = f"kumo-tabular-{size}"
-    backend = sdm.load(model)
+    backend = load(model)
     context = spec(model, rows=table(60, 0), num_estimators=2)
     actual = answer(backend, backend.fit(context, nothing), QUERY)
     assert backend.info.id == model
@@ -249,9 +220,8 @@ def test_predicts_beside_a_fit(loaded, model):
             predicts += 1
     assert predicts > 1
     np.testing.assert_array_equal(answer(backend, fit.result(), QUERY), expected)
-    # Both networks have at least 12 layers. TabICL's compiled fit takes the estimators
-    # through them together, the others one by one.
-    assert len(callers) >= (12 if model == "tabicl-v2" else 2 * 12)
+    # Both networks have at least 12 layers.
+    assert len(callers) >= 12
     # A predict must not run the checkpoint of the fit beside it, nor of one that is over.
     assert len({*callers}) == 1
     assert threading.get_ident() not in callers
@@ -262,8 +232,10 @@ def test_abandoned_fit_leaves_nothing_behind(loaded, model):
     backend = loaded(model)
     fitted = backend.fit(spec(model), nothing)
     expected = answer(backend, fitted, QUERY)
-    # TabICL's compiled fit has 18 steps.
-    for calls in (1, 9, 18) if model == "tabicl-v2" else (1, 20, 70):
+    counting = Mock()
+    backend.fit(spec(model, "value", num_estimators=3), counting)
+    steps = counting.call_count
+    for calls in (1, steps // 2, steps):
         # Raises on the last call, and StopIteration if it is called again.
         checkpoint = Mock(side_effect=[*[None] * (calls - 1), TimeoutError])
         with pytest.raises(TimeoutError):
@@ -298,19 +270,15 @@ def test_only_the_seed_is_random(loaded, model):
 
 @pytest.mark.parametrize("target", ["label", "digit"])
 @pytest.mark.parametrize("model", SMALL)
-def test_nbytes_is_what_the_context_holds(loaded, model, target):
-    backend = loaded(model)
+def test_nbytes_is_what_the_context_holds(model, target):
+    backend = parity.load_path(lambda: load(model), compiled=False)
     fitted = backend.fit(spec(model, target, num_estimators=2), nothing)
-    # torch writes every storage it can reach once and whole, the network aside.
-    held = copy.copy(fitted.model)
-    held._modules = {}
-    file = io.BytesIO()
-    torch.save(held, file)
-    assert fitted.nbytes == pytest.approx(file.tell(), rel=0.05)
-    answer(backend, fitted, QUERY)
-    file = io.BytesIO()
-    torch.save(held, file)
-    assert fitted.nbytes == pytest.approx(file.tell(), rel=0.05)
+    for _ in range(2):
+        # torch writes every storage it can reach once and whole.
+        file = io.BytesIO()
+        torch.save(fitted, file)
+        assert fitted.nbytes == pytest.approx(file.tell(), rel=0.05)
+        answer(backend, fitted, QUERY)
 
 
 def test_refused_contexts(loaded):
@@ -331,12 +299,12 @@ def test_features_that_the_recipe_counts(loaded, plain):
         rows = pa.table(columns | {"label": np.arange(400) % 2})
         return spec(model, rows=rows, features=features)
 
-    def columns_read(network: Any) -> int:
-        return len(network._cache[0]["x_schemas"][0].columns["numerical"])
-
-    assert columns_read(loaded(model).fit(context(250), nothing).model) == 500
-    reference(plain(model), context(251), context(251).rows.slice(0, 1))
-    assert columns_read(plain(model)) == 500  # of 502
+    fitted = loaded(model).fit(context(250), nothing)
+    assert fitted.context.means.shape[-1] == 500
+    network = plain(model)
+    reference(network, context(251), context(251).rows.slice(0, 1))
+    [schema] = network._cache[0]["x_schemas"]
+    assert len(schema.columns["numerical"]) == 500  # of 502
     with pytest.raises(TooLargeError, match="count twice"):
         loaded(model).fit(context(251), nothing)
 
@@ -365,25 +333,24 @@ def test_feature_named_like_one_of_the_recipe(loaded, plain):
     ],
 )
 def test_large_queries_take_bounded_passes(
-    loaded, plain, monkeypatch, model, target, estimators
+    plain, monkeypatch, model, target, estimators
 ):
-    backend = loaded(model)
+    backend = parity.load_path(lambda: load(model), compiled=False)
     context = spec(model, target, num_estimators=estimators)
     fitted = backend.fit(context, nothing)
     query = table(900, 1)
     cells: list[int] = []
-    task = "regression" if target == "value" else "classification"
-    network = backend._model.models[task]
+    network = TabICLNetwork if model == "tabicl-v2" else KumoNetwork
     forward = network.forward
 
-    def spy(*args, **inputs):
-        cells.append((args[0] if args else inputs["x"]).numel())
-        return forward(*args, **inputs)
+    def spy(self, x, cache):
+        cells.append(x.numel())
+        return forward(self, x, cache)
 
     with monkeypatch.context() as patch:
         patch.setattr(network, "forward", spy)
         actual = answer(backend, fitted, query)
-    assert cells
+    assert len(cells) > 1
     assert max(cells) <= 1 << 15
     assert_same(actual, reference(plain(model), context, query))
     assert answer(backend, fitted, query.slice(0, 0)).shape == (0, actual.shape[1])

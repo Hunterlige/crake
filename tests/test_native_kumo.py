@@ -5,7 +5,7 @@ import parity
 import pyarrow as pa
 import pytest
 
-pytest.importorskip("sdm")
+pytest.importorskip("huggingface_hub")
 
 from crake.api import ColumnType, ContextSpec, InvalidRequestError, Task
 from crake.models import kumo
@@ -128,7 +128,7 @@ def test_only_numbers_or_only_categories_vary(paths, dropped, estimators):
 
 
 def test_a_context_of_one_row_with_a_gap(paths):
-    # sdm keeps every column of a single row, so the fourth estimator ranks numbers among
+    # The recipe keeps every column of a single row, so the fourth estimator ranks numbers among
     # none.
     numbers = {"a": ColumnType.NUMERICAL, "b": ColumnType.NUMERICAL}
     spec = ContextSpec(

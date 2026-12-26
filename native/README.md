@@ -53,7 +53,7 @@ Each network's file has a binding of the same name in `crake/native/`, which mir
    - `by_input` gives a weight in the right layout, without a copy after `store_by_column`.
    - `fit_units` splits a layer into units of up to some 25 ms.
    - `torch.get_num_threads()` is the number of threads, so there is one setting for both paths.
-3. Use it in the model's backend. The path is chosen when the model loads, and a context's keys and values have the layout of that path. For TabICL this is done: `tabicl.load` returns a `NetworkLoops` from `crake/native/sdm.py`.
+3. Use it in the model's backend. The path is chosen when the model loads, and a context's keys and values have the layout of that path. `crake/models/tabicl.py` shows both paths.
 4. Test it with `tests/parity.py`: `check` compares both paths for 1 to 300 rows and several thread counts, and `check_checkpoints` interrupts a fit. `tests/test_native_tabdpt.py` shows how.
 
 Scratch memory isn't initialised, and asking for more than announced aborts the process. A few kernels write past their last row or read whole panels: `attend_scratch` counts that.

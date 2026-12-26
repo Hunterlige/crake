@@ -12,7 +12,7 @@ MODULES = {
     "kumo-tabular-small": "kumo",
     "kumo-tabular-medium": "kumo",
     "kumo-tabular-large": "kumo",
-    "tabicl-v2": "sdm",
+    "tabicl-v2": "tabicl",
     "tabdpt-1.3": "tabdpt",
     "survivalpfn-v0.1": "survivalpfn",
     "causalpfn-v0": "causalpfn",
