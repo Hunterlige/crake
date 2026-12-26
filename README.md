@@ -23,14 +23,6 @@ An inference engine for tabular foundation models, which predict from a table of
 - 🐍 Installable via `pip`, with a scikit-learn client
 - 🌐 HTTP API that follows NVIDIA's NIM
 
-```python
-clf = CrakeClassifier()  # talks to a Crake server
-clf.fit(X_train, y_train)  # the server processes the table once
-clf.predict_proba(X_new)  # sends and computes only the new rows
-```
-
-Crake changes the speed, not the answers: they equal those of the libraries the models come from, up to rounding. The tests check this, and each module in `crake/models/` lists its exceptions. TabICL runs on NVIDIA's `sdm`, so it matches `sdm` and not the authors' `tabicl` package, which orders its ensembles differently.
-
 ## Installation
 
 ```bash
