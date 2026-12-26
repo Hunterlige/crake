@@ -37,13 +37,11 @@ Crake changes the speed, not the answers: they equal those of the libraries the 
 pip install "crake[server,client,sdm]"
 ```
 
-Needs Python 3.13 or later. Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL.
-
-On Apple silicon Macs with macOS 15 or later, every model except TabPFN runs on [compiled loops](native/README.md). Everywhere else, models run on PyTorch, with the same answers up to rounding.
+Needs Python 3.13 or later. Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL. On macOS, the `tabpfn` extra may also need `brew install libomp`.
 
 ## Quickstart
 
-Start a server, and leave it running. The first start downloads the model's weights from Hugging Face. It is ready when it prints `Uvicorn running on http://127.0.0.1:8000`.
+Start a server, and leave it running. The first start downloads the model's weights from Hugging Face.
 
 ```bash
 crake serve kumo-tabular-small
@@ -70,6 +68,19 @@ print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 
 The server has no authentication, and listens on localhost only. Before others may use it, put a [gateway](docs/deployment.md#gateway) in front.
 
+## Models
+
+| Model | Tasks | Labeled rows, at most | Features, at most | Extra | License of the weights |
+| --- | --- | ---: | ---: | --- | --- |
+| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | `sdm` | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
+| `tabicl-v2` | classification, regression | 100,000 | 2,000 | `sdm` | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
+| `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | `tabdpt` | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
+| `survivalpfn-v0.1` | survival | 50,000 | 1,000 | `survivalpfn` | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
+| `causalpfn-v0` | treatment effect | 4,096 | 99 | `causalpfn` | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
+| `tabpfn-3.5` | classification, regression | 5,000 | set by its weights | `tabpfn` | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) |
+
+These are the limits the server enforces. A table may need more memory than you have long before it reaches them.
+
 ## Learn more
 
 | | |
@@ -89,21 +100,6 @@ Examples, all on small tables, to run from a clone of this repository:
 | [sessions.sh](examples/sessions.sh) | HTTP with curl | the server above |
 | [survival.py](examples/survival.py) | time until an event, with the engine inside a Python program | the `survivalpfn` extra |
 | [toy_model.py](examples/toy_model.py) | a model of your own | nothing more |
-
-## Models
-
-| Model | Tasks | Labeled rows, at most | Features, at most | Extra | License of the weights |
-| --- | --- | ---: | ---: | --- | --- |
-| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | `sdm` | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
-| `tabicl-v2` | classification, regression | 100,000 | 2,000 | `sdm` | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
-| `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | `tabdpt` | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
-| `survivalpfn-v0.1` | survival | 50,000 | 1,000 | `survivalpfn` | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
-| `causalpfn-v0` | treatment effect | 4,096 | 99 | `causalpfn` | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
-| `tabpfn-3.5` | classification, regression | 5,000 | set by its weights | `tabpfn` | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) |
-
-These are the limits the server enforces. A table may need more memory than you have long before it reaches them.
-
-TabPFN's weights and its outputs may not be used commercially or in production, and its license forbids offering the model as a hosted service or API, even for free. The weights download only after you accept Prior Labs' terms; without them the server says what to do. On macOS the `tabpfn` extra also needs `brew install libomp`. Crake's TabPFN has only been tested with random weights, never with the released ones.
 
 ## Benchmarks
 
