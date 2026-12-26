@@ -4,8 +4,6 @@ import argparse
 import sys
 from collections.abc import Sequence
 
-SERVER_PACKAGES = {"python_multipart", "starlette", "uvicorn"}
-
 
 def main(argv: Sequence[str] | None = None) -> None:
     argv = sys.argv[1:] if argv is None else argv
@@ -21,11 +19,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 
 def _serve(argv: Sequence[str]) -> None:
-    # Imported here, because the client's users do not have the server's packages.
-    try:
-        from crake import server
-    except ModuleNotFoundError as e:
-        if e.name not in SERVER_PACKAGES:
-            raise
-        sys.exit('crake serve needs the server extra: pip install "crake[server]"')
+    # Imported here, since it takes a while and `crake --help` does not need it.
+    from crake import server
+
     server.main(argv)

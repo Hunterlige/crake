@@ -26,7 +26,18 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
-dependencies = ["numpy", "pyarrow"]
+dependencies = [
+    "httpx",
+    "huggingface-hub",
+    "numpy",
+    "pyarrow",
+    "python-multipart",
+    "safetensors",
+    "scikit-learn>=1.6",
+    "starlette",
+    "torch>=2.7",
+    "uvicorn",
+]
 
 [project.scripts]
 crake = "crake.cli:main"
@@ -37,13 +48,7 @@ Documentation = "https://github.com/Hunterlige/crake/blob/main/API.md"
 Issues = "https://github.com/Hunterlige/crake/issues"
 
 [project.optional-dependencies]
-client = ["httpx", "scikit-learn>=1.6"]
-server = ["starlette", "uvicorn", "python-multipart"]
-kumo = ["torch>=2.7", "huggingface-hub"]
-tabicl = ["torch>=2.7", "huggingface-hub"]
-tabdpt = ["torch>=2.7", "huggingface-hub", "safetensors", "scikit-learn>=1.6"]
-# The former name of kumo and tabicl, which then ran on NVIDIA's library.
-sdm = ["crake[kumo,tabicl]"]
+# For the models that need their authors' packages.
 # Pinned, like TabPFN to a minor release, since the backends use private functions.
 survivalpfn = ["survivalpfn==0.1.0"]
 causalpfn = ["causalpfn==0.1.5"]
@@ -53,8 +58,8 @@ tabpfn = ["tabpfn>=10.5,<10.6"]
 [dependency-groups]
 # The tests hold Kumo-Tabular and TabICL against NVIDIA's structured-data-models, and TabDPT
 # against its authors' package. That one wants a faiss-cpu without wheels for Python 3.15.
-dev = ["duckdb", "httpx", "pandas", "pyright", "pytest", "ruff", "structured-data-models==0.4.0", "tabdpt>=1.3.2,<1.4; python_version < '3.15'", "torch", { include-group = "bench" }]
-bench = ["polars", "scikit-learn"]
+dev = ["duckdb", "pandas", "pyright", "pytest", "ruff", "structured-data-models==0.4.0", "tabdpt>=1.3.2,<1.4; python_version < '3.15'", { include-group = "bench" }]
+bench = ["polars"]
 
 # PyTorch's own index has CPU builds for Linux. PyPI's bring gigabytes of CUDA libraries.
 # This applies to checkouts and the Docker image, not to an installed wheel.

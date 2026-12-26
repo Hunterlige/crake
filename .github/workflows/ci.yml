@@ -77,7 +77,7 @@ jobs:
       - name: Install the wheel into an empty environment and start it
         run: |
           uv venv "$RUNNER_TEMP/clean"
-          uv pip install --python "$RUNNER_TEMP/clean" "$(echo dist/*.whl)[client,server]"
+          uv pip install --python "$RUNNER_TEMP/clean" --torch-backend cpu dist/*.whl
           cd "$RUNNER_TEMP"
           clean/bin/python -c "import crake; crake.CrakeClassifier, crake.CrakeRegressor, crake.CrakeClient"
           clean/bin/crake serve --help

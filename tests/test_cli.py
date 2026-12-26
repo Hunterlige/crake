@@ -27,11 +27,3 @@ def test_help_names_the_commands(capsys: pytest.CaptureFixture[str]):
 def test_wrong_commands_are_refused(argv: list[str]):
     with pytest.raises(SystemExit, match="2"):
         cli.main(argv)
-
-
-def test_missing_server_extra(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delitem(sys.modules, "crake.server")
-    monkeypatch.delattr("crake.server")
-    monkeypatch.setitem(sys.modules, "uvicorn", None)
-    with pytest.raises(SystemExit, match=r"crake\[server\]"):
-        cli.main(["serve", "tabicl-v2"])

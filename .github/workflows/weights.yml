@@ -24,6 +24,6 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.17"
-      - run: uv sync --locked --extra client --extra server --extra kumo --extra tabicl --extra tabdpt --extra survivalpfn --extra causalpfn
+      - run: uv sync --locked --extra survivalpfn --extra causalpfn
       # Without TabPFN, whose weights need someone to accept Prior Labs' terms.
       - run: uv run --no-sync pytest -m weights --ignore tests/test_tabpfn.py --durations 10

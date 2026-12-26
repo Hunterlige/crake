@@ -9,7 +9,7 @@ if TYPE_CHECKING:
 
 __all__ = ["CrakeClassifier", "CrakeClient", "CrakeRegressor"]
 
-# Imported on first use, because a server does not need the client's dependencies.
+# Imported on first use, so that a server does not load the client's packages.
 _MODULES = {
     "CrakeClient": "client",
     "CrakeClassifier": "estimators",

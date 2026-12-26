@@ -298,47 +298,25 @@ name = "crake"
 version = "0.0.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
+    { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "pyarrow" },
+    { name = "python-multipart" },
+    { name = "safetensors" },
+    { name = "scikit-learn" },
+    { name = "starlette" },
+    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
 causalpfn = [
     { name = "causalpfn" },
 ]
-client = [
-    { name = "httpx" },
-    { name = "scikit-learn" },
-]
-kumo = [
-    { name = "huggingface-hub" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-]
-sdm = [
-    { name = "huggingface-hub" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-]
-server = [
-    { name = "python-multipart" },
-    { name = "starlette" },
-    { name = "uvicorn" },
-]
 survivalpfn = [
     { name = "survivalpfn" },
-]
-tabdpt = [
-    { name = "huggingface-hub" },
-    { name = "safetensors" },
-    { name = "scikit-learn" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
-]
-tabicl = [
-    { name = "huggingface-hub" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
 ]
 tabpfn = [
     { name = "tabpfn" },
@@ -347,68 +325,48 @@ tabpfn = [
 [package.dev-dependencies]
 bench = [
     { name = "polars" },
-    { name = "scikit-learn" },
 ]
 dev = [
     { name = "duckdb" },
-    { name = "httpx" },
     { name = "pandas" },
     { name = "polars" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
-    { name = "scikit-learn" },
     { name = "structured-data-models" },
     { name = "tabdpt", marker = "python_full_version < '3.15'" },
-    { name = "torch", version = "2.16.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
-    { name = "torch", version = "2.16.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "causalpfn", marker = "extra == 'causalpfn'", specifier = "==0.1.5" },
-    { name = "crake", extras = ["kumo", "tabicl"], marker = "extra == 'sdm'" },
-    { name = "httpx", marker = "extra == 'client'" },
-    { name = "huggingface-hub", marker = "extra == 'kumo'" },
-    { name = "huggingface-hub", marker = "extra == 'tabdpt'" },
-    { name = "huggingface-hub", marker = "extra == 'tabicl'" },
+    { name = "httpx" },
+    { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "pyarrow" },
-    { name = "python-multipart", marker = "extra == 'server'" },
-    { name = "safetensors", marker = "extra == 'tabdpt'" },
-    { name = "scikit-learn", marker = "extra == 'client'", specifier = ">=1.6" },
-    { name = "scikit-learn", marker = "extra == 'tabdpt'", specifier = ">=1.6" },
-    { name = "starlette", marker = "extra == 'server'" },
+    { name = "python-multipart" },
+    { name = "safetensors" },
+    { name = "scikit-learn", specifier = ">=1.6" },
+    { name = "starlette" },
     { name = "survivalpfn", marker = "extra == 'survivalpfn'", specifier = "==0.1.0" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=10.5,<10.6" },
-    { name = "torch", marker = "sys_platform == 'linux' and extra == 'kumo'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch", marker = "sys_platform == 'linux' and extra == 'tabdpt'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch", marker = "sys_platform == 'linux' and extra == 'tabicl'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "torch", marker = "sys_platform != 'linux' and extra == 'kumo'", specifier = ">=2.7" },
-    { name = "torch", marker = "sys_platform != 'linux' and extra == 'tabdpt'", specifier = ">=2.7" },
-    { name = "torch", marker = "sys_platform != 'linux' and extra == 'tabicl'", specifier = ">=2.7" },
-    { name = "uvicorn", marker = "extra == 'server'" },
+    { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.7" },
+    { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
+    { name = "uvicorn" },
 ]
-provides-extras = ["client", "server", "kumo", "tabicl", "tabdpt", "sdm", "survivalpfn", "causalpfn", "tabpfn"]
+provides-extras = ["survivalpfn", "causalpfn", "tabpfn"]
 
 [package.metadata.requires-dev]
-bench = [
-    { name = "polars" },
-    { name = "scikit-learn" },
-]
+bench = [{ name = "polars" }]
 dev = [
     { name = "duckdb" },
-    { name = "httpx" },
     { name = "pandas" },
     { name = "polars" },
     { name = "pyright" },
     { name = "pytest" },
     { name = "ruff" },
-    { name = "scikit-learn" },
     { name = "structured-data-models", specifier = "==0.4.0" },
     { name = "tabdpt", marker = "python_full_version < '3.15'", specifier = ">=1.3.2,<1.4" },
-    { name = "torch", marker = "sys_platform != 'linux'" },
-    { name = "torch", marker = "sys_platform == 'linux'", index = "https://download.pytorch.org/whl/cpu" },
 ]
 
 [[package]]

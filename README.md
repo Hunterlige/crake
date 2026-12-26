@@ -26,10 +26,10 @@ An inference engine for tabular foundation models, which predict from a table of
 ## Installation
 
 ```bash
-pip install "crake[server,client,kumo]"
+pip install crake
 ```
 
-Each model family has its own extra, listed under [Models](#models). On macOS, the `tabpfn` extra may also need `brew install libomp`.
+This includes the client, the server, Kumo-Tabular, TabICL and TabDPT. Other models need an extra, listed under [Models](#models), such as `pip install "crake[tabpfn]"`. On macOS, that one may also need `brew install libomp`.
 
 ## Quickstart
 
@@ -64,9 +64,9 @@ The server has no authentication, and listens on localhost only. Before others m
 
 | Model | Tasks | Labeled rows, at most | Features, at most | Extra | License of the weights |
 | --- | --- | ---: | ---: | --- | --- |
-| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | `kumo` | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
-| `tabicl-v2` | classification, regression | 100,000 | 2,000 | `tabicl` | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
-| `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | `tabdpt` | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
+| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | none | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
+| `tabicl-v2` | classification, regression | 100,000 | 2,000 | none | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
+| `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | none | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
 | `survivalpfn-v0.1` | survival | 50,000 | 1,000 | `survivalpfn` | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
 | `causalpfn-v0` | treatment effect | 4,096 | 99 | `causalpfn` | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
 | `tabpfn-3.5` | classification, regression | 5,000 | set by its weights | `tabpfn` | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) |
