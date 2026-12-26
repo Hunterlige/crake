@@ -29,7 +29,7 @@ An inference engine for tabular foundation models, which predict from a table of
 pip install "crake[server,client,sdm]"
 ```
 
-Needs Python 3.13 or later. Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL. On macOS, the `tabpfn` extra may also need `brew install libomp`.
+Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL. On macOS, the `tabpfn` extra may also need `brew install libomp`.
 
 ## Quickstart
 
