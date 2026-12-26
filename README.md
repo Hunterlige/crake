@@ -17,7 +17,7 @@ An inference engine for tabular foundation models, which predict from a table of
 </p>
 
 - ⚡️ 3x faster predictions than `sdm`, and 2.4x faster fits or better, with compiled loops on Apple silicon
-- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call
+- 👥 9x the requests of `sdm` with 8 callers, since questions about the same table run as one call. `sdm` is a library and not a server, so here its callers wait for a lock
 - 🎯 Same answers as the libraries the models run on, up to rounding
 - 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
 - 🐍 Installable via `pip`, with a scikit-learn client
@@ -29,7 +29,7 @@ An inference engine for tabular foundation models, which predict from a table of
 pip install crake
 ```
 
-This includes the client, the server, Kumo-Tabular, TabICL and TabDPT. Other models need an extra, listed under [Models](#models), such as `pip install "crake[tabpfn]"`. On macOS, that one may also need `brew install libomp`.
+This includes the client, the server and every model but TabPFN, which needs `pip install "crake[tabpfn]"`. On macOS, that may also need `brew install libomp`.
 
 ## Quickstart
 
@@ -67,8 +67,8 @@ The server has no authentication, and listens on localhost only. Before others m
 | `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | none | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
 | `tabicl-v2` | classification, regression | 100,000 | 2,000 | none | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
 | `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | none | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
-| `survivalpfn-v0.1` | survival | 50,000 | 1,000 | `survivalpfn` | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
-| `causalpfn-v0` | treatment effect | 4,096 | 99 | `causalpfn` | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
+| `survivalpfn-v0.1` | survival | 50,000 | 1,000 | none | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
+| `causalpfn-v0` | treatment effect | 4,096 | 99 | none | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
 | `tabpfn-3.5` | classification, regression | 5,000 | set by its weights | `tabpfn` | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) |
 
 These are the limits the server enforces. A table may need more memory than you have long before it reaches them.
@@ -90,7 +90,7 @@ Examples, all on small tables, to run from a clone of this repository:
 | [churn_polars.py](examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
 | [quantiles.py](examples/quantiles.py) | a range for each prediction | the server above |
 | [sessions.sh](examples/sessions.sh) | HTTP with curl | the server above |
-| [survival.py](examples/survival.py) | time until an event, with the engine inside a Python program | the `survivalpfn` extra |
+| [survival.py](examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
 | [toy_model.py](examples/toy_model.py) | a model of your own | nothing more |
 
 ## Benchmarks

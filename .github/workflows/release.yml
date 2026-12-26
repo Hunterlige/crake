@@ -42,7 +42,7 @@ jobs:
       - run: uv build --wheel --out-dir dist sdist/*.tar.gz
       - name: Test the compiled loops as installed from the wheel
         run: |
-          uv sync --locked --no-install-project --extra survivalpfn --extra causalpfn
+          uv sync --locked --no-install-project
           uv pip install --no-deps dist/crake-*-py3-none-macosx_15_0_arm64.whl
           cd "$RUNNER_TEMP" # Where `crake` is the installed one and not the checkout.
           "$GITHUB_WORKSPACE/.venv/bin/python" -c "from crake import native; assert native.library()"

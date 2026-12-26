@@ -3,17 +3,13 @@
 
 import ctypes
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
 from crake.backend import Checkpoint
+from crake.models.survivalpfn_network import Layer
 from crake.native import by_input, fit_units, library, pointer, pointers, unsupported
-
-if TYPE_CHECKING:
-    # CausalPFN's has the same fields, and either library may be missing.
-    from survivalpfn.models.transformer_layer import TransformerEncoderLayer
 
 KeysValues = tuple[tuple[Tensor, Tensor], ...]
 
@@ -55,13 +51,11 @@ class SurvivalPFNLoops:
     """Per layer, a context's keys are [heads, channels, rows] here, the transpose of
     PyTorch's, and its values [heads, rows, channels]."""
 
-    def __init__(
-        self, loops: ctypes.CDLL, layers: "Sequence[TransformerEncoderLayer]"
-    ) -> None:
+    def __init__(self, loops: ctypes.CDLL, layers: Sequence[Layer]) -> None:
         self._predict = loops.survivalpfn_predict_rows
         self._fit = loops.survivalpfn_fit_rows
         self._predict.restype = self._fit.restype = None
-        d, heads = layers[0].embed_dim, layers[0].num_heads
+        d, heads = layers[0].width, layers[0].heads
         self._width, self._heads, self._channels = d, heads, d // heads
         # Kept, since Rust holds only their addresses.
         self._weights = [
@@ -136,12 +130,10 @@ class SurvivalPFNLoops:
         )
 
 
-def load(
-    network: str, layers: "Sequence[TransformerEncoderLayer]"
-) -> SurvivalPFNLoops | None:
-    """The loops for either library's layers, or None for PyTorch."""
+def load(network: str, layers: Sequence[Layer]) -> SurvivalPFNLoops | None:
+    """The loops for either network's layers, or None for PyTorch."""
     if (loops := library()) is None:
         return None
-    if layers[0].embed_dim % (16 * layers[0].num_heads):
+    if layers[0].width % (16 * layers[0].heads):
         return unsupported(network, "its heads aren't multiples of 16 channels wide")
     return SurvivalPFNLoops(loops, layers)

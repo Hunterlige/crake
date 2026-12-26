@@ -7,7 +7,7 @@ from crake.api import ModelNotFoundError
 from crake.backend import Backend
 
 # Each module has `load(model_id) -> Backend`, and is imported only when one of its
-# models is loaded, since its dependencies are optional.
+# models is loaded, since TabPFN's package is optional.
 MODULES = {
     "kumo-tabular-small": "kumo",
     "kumo-tabular-medium": "kumo",

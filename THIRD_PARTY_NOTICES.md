@@ -9,8 +9,8 @@ Dependencies and model weights are not part of Crake. They are downloaded separa
 | Project | Adapted in | License |
 | --- | --- | --- |
 | [TabDPT](https://github.com/layer6ai-labs/TabDPT-inference) | `crake/models/tabdpt.py`, `crake/models/tabdpt_network.py`, `native/src/tabdpt.rs` | Apache 2.0 |
-| [SurvivalPFN](https://github.com/rgklab/SurvivalPFN) | `crake/models/survivalpfn.py`, `crake/survival.py`, `native/src/survivalpfn.rs` | Apache 2.0, one sentence differs |
-| [CausalPFN](https://github.com/vdblm/CausalPFN) | `crake/models/causalpfn.py`, `native/src/survivalpfn.rs` | CausalPFN License 1.0, below |
+| [SurvivalPFN](https://github.com/rgklab/SurvivalPFN) | `crake/models/survivalpfn.py`, `crake/models/survivalpfn_network.py`, `crake/survival.py`, `native/src/survivalpfn.rs` | Apache 2.0, one sentence differs |
+| [CausalPFN](https://github.com/vdblm/CausalPFN) | `crake/models/causalpfn.py`, `crake/models/survivalpfn_network.py`, `native/src/survivalpfn.rs` | CausalPFN License 1.0, below |
 | [TabPFN](https://github.com/PriorLabs/TabPFN) | `crake/models/tabpfn.py` | Apache 2.0 |
 | [structured-data-models](https://github.com/NVIDIA/structured-data-models) | `crake/models/blocks.py`, `crake/models/recipe.py`, `crake/models/kumo.py`, `crake/models/kumo_network.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/sdm.rs`, `native/src/kumo.rs`, `native/src/kumo_recipe.rs`, `native/src/tabicl.rs` | Apache 2.0 |
 | [TabICL](https://github.com/soda-inria/tabicl), through structured-data-models | `crake/models/blocks.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/tabicl.rs` | BSD 3-Clause, below |
@@ -27,7 +27,7 @@ Adapted: the network's layers and its forward pass, split at its context cache; 
 
 Copyright 2026 Shi-ang Qi, Vahid Balazadeh, Michael Cooper, Russell Greiner, Rahul G. Krishnan
 
-Adapted: the network's forward pass, split at its context cache; normalizing and clipping of the features; the reduction of wide tables; the survival function, median and restricted mean of a histogram. `native/src/survivalpfn.rs` has the layers in Rust.
+Adapted: the network's layers and its forward pass, split at its context cache; normalizing and clipping of the features; the scaling of times; the reduction of wide tables; the survival function, median and restricted mean of a histogram. `native/src/survivalpfn.rs` has the layers in Rust.
 
 Its license file is the Apache License 2.0, except that section 6 ends "except as required for describing the origin of the Work and reproducing the content of the NOTICE file", without "reasonable and customary use in".
 
@@ -35,7 +35,7 @@ Its license file is the Apache License 2.0, except that section 6 ends "except a
 
 Its license file names no copyright holder.
 
-Adapted: the network's forward pass, split at its context cache; normalizing and clipping of the features; the scaling of the network's output. `native/src/survivalpfn.rs` has the layers in Rust.
+Adapted: the network's layers and its forward pass, split at its context cache; normalizing and clipping of the features; the scaling of outcomes and of the network's output. `native/src/survivalpfn.rs` has the layers in Rust.
 
 ```text
                                  CausalPFN License

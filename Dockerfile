@@ -3,7 +3,7 @@
 # Serves one model on the CPU. The first start downloads its weights into the volume.
 #   docker build -t crake .
 #   docker run --rm -p 127.0.0.1:8000:8000 -v crake-weights:/weights crake
-# Another model: docker run ... tabdpt-1.3, for some after docker build --build-arg EXTRA=...
+# Another model, any but TabPFN: docker run ... tabdpt-1.3
 
 FROM ghcr.io/astral-sh/uv:0.12.17@sha256:10787c682e4184e4f290de1171fd4703dc63de99221f10fe1c99002ce7fa9acc AS uv
 
@@ -11,14 +11,12 @@ FROM python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf
 COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
-# The model's extra, if it needs one: survivalpfn or causalpfn.
-ARG EXTRA=
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-install-project ${EXTRA:+--extra "$EXTRA"}
+    uv sync --locked --no-dev --no-install-project
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable ${EXTRA:+--extra "$EXTRA"}
+    uv sync --locked --no-dev --no-editable
 
 FROM python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 RUN useradd --create-home --uid 10001 crake && install -d -o crake -g crake /weights

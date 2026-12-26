@@ -14,19 +14,13 @@ and its own answers change from fit to fit; `_Reduction` drops them.
 import math
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Self, cast
+from typing import Any, Self
 
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
-from survivalpfn.models import InContextModel, TabDPTLongContextModel
-from survivalpfn.models.constants import EPSILON_STABILITY
-from survivalpfn.models.model import maskmean, maskstd
-from survivalpfn.models.transformer_layer import TransformerEncoderLayer
-from survivalpfn.models.utils import lognormal_transform, pad_x
 from torch import Tensor
 
 from crake.api import (
@@ -38,6 +32,8 @@ from crake.api import (
     Task,
 )
 from crake.backend import Checkpoint
+from crake.models import survivalpfn_network
+from crake.models.survivalpfn_network import Network, masked_mean, masked_std
 from crake.native import survivalpfn as native
 from crake.tables import FeatureEncoder, floats
 from crake.weights import store_by_column
@@ -54,6 +50,7 @@ _REVISION = "a4ccf9950c73723ca20296f624e649f344e2165a"
 _MAX_CONTEXT_ROWS = 50_000
 _MAX_FEATURES = 1_000
 
+EPS = 1e-20
 _OUTLIER_SIGMAS = 10
 # Units of a fit on PyTorch, to keep checkpoints tens of milliseconds apart.
 # Context rows that attend at once: with 500, a fit of 4,000 rows took about 1.5 to 2 times
@@ -147,14 +144,14 @@ class _Scaling:
     @classmethod
     def fit(cls, x: Tensor) -> Self:
         present = ~torch.isnan(x)
-        mean = maskmean(x, present, dim=0)
-        std = maskstd(x, present, dim=0) + EPSILON_STABILITY
+        mean = masked_mean(x, present)
+        std = masked_std(x, present) + EPS
         x = (x - mean) / std
         present = ~torch.isnan(x)
-        center = maskmean(x, present, dim=0)
-        cutoff = _OUTLIER_SIGMAS * maskstd(x, present, dim=0)
+        center = masked_mean(x, present)
+        cutoff = _OUTLIER_SIGMAS * masked_std(x, present)
         inliers = present & (cutoff >= torch.abs(x - center))
-        cutoff = _OUTLIER_SIGMAS * maskstd(x, inliers, dim=0)
+        cutoff = _OUTLIER_SIGMAS * masked_std(x, inliers)
         return cls(mean, std, center - cutoff, center + cutoff)
 
     def apply(self, x: Tensor) -> Tensor:
@@ -189,16 +186,16 @@ class FittedSurvivalPFN:
 
 
 class SurvivalPFNBackend:
-    def __init__(self, model: InContextModel) -> None:
-        self._net = cast(TabDPTLongContextModel, model.model).eval()
-        self._bin_edges = cast(Tensor, model.bin_edges)
-        self._device = self._bin_edges.device
-        self._layers = cast(
-            list[TransformerEncoderLayer], [*self._net.transformer_encoder]
-        )
+    def __init__(self, network: Network) -> None:
+        self._net = network
+        self._device = network.encoder.weight.device
+        # In standard deviations of the logarithm of time.
+        self._bin_edges = torch.linspace(-5, 5, network.bins, device=self._device)
+        # Typed as Any because attributes of a torch module are Tensor | Module.
+        self._layers: list[Any] = [*network.transformer_encoder]
         self._loops = native.load("SurvivalPFN", self._layers)
         # The network's first input is the event indicator.
-        self._width = self._net.num_features - 1
+        self._width = self._net.features - 1
 
     @property
     def info(self) -> ModelInfo:
@@ -220,13 +217,16 @@ class SurvivalPFNBackend:
         if x.shape[1] > self._width:
             reduction, x = _Reduction.fit(x, self._width, checkpoint)
 
-        mean, std = time.mean(dim=0), time.std(dim=0) + EPSILON_STABILITY
+        # Kept as [1], since PyTorch rounds a tensor without dimensions differently.
+        mean = time.mean(0, keepdim=True)
+        std = time.std(0, keepdim=True) + EPS
         if not torch.isfinite(std):
             raise InvalidRequestError(f"times in {spec.target!r} are too large")
         inputs = self._inputs(event, x)
         scaling = _Scaling.fit(inputs)
         rows = self._embed(scaling.apply(inputs))
-        y = lognormal_transform(time, mean, std, "lognormal2normal")
+        center, spread = _log_normal(mean, std)
+        y = (time.log() - center) / spread
         rows = rows + self._net.ynorm(self._net.y_encoder(y[None, :, None]))
 
         checkpoint()
@@ -235,7 +235,10 @@ class SurvivalPFNBackend:
         else:
             keys_values = tuple(self._run_context(rows, checkpoint))
 
-        edges = lognormal_transform(self._bin_edges, mean, std, "normal2lognormal")
+        # Kept within float32, and above 0.
+        limits = torch.finfo(torch.float32)
+        exponents = center + spread * self._bin_edges
+        edges = exponents.clamp(math.log(limits.tiny), math.log(limits.max)).exp()
         return FittedSurvivalPFN(
             encoder=encoder,
             reduction=reduction,
@@ -259,7 +262,7 @@ class SurvivalPFNBackend:
         else:
             for layer, (k, v) in zip(self._layers, fitted.keys_values, strict=True):
                 h = _attend(layer, h, k, v)
-        logits = self._net.head(h[0])[:, -self._net.nbins :]
+        logits = self._net.head(h[0])[:, -self._net.bins :]
         return SurvivalResult(
             edges=np.broadcast_to(fitted.edges, (len(x), len(fitted.edges))),
             probabilities=torch.softmax(logits, dim=-1).cpu().numpy(),
@@ -279,7 +282,7 @@ class SurvivalPFNBackend:
                 f"times in {spec.target!r} must be finite and not negative"
             )
         # The maximum is the caller's own number, which float32 could round down.
-        return self._tensor(event), time + EPSILON_STABILITY, float(values.max())
+        return self._tensor(event), time + EPS, float(values.max())
 
     def _tensor(self, x: npt.NDArray[np.float64]) -> Tensor:
         return torch.tensor(x, device=self._device, dtype=torch.float32)
@@ -287,7 +290,7 @@ class SurvivalPFNBackend:
     def _inputs(self, event: Tensor, x: npt.NDArray[np.float64]) -> Tensor:
         """[rows, 1, network features], the layout of upstream's statistics."""
         table = torch.cat([event[:, None], self._tensor(x)], dim=1)
-        return pad_x(table, self._net.num_features)[:, None]
+        return F.pad(table, (0, self._net.features - table.shape[1]))[:, None]
 
     def _embed(self, inputs: Tensor) -> Tensor:
         """[1, rows, channels]"""
@@ -299,7 +302,7 @@ class SurvivalPFNBackend:
         """Each layer's keys and values."""
         layers = self._layers
         for i, layer in enumerate(layers):
-            shape = (1, layer.num_heads, x.shape[1], layer.head_dim)
+            shape = (1, layer.heads, x.shape[1], layer.channels)
             k, v = x.new_empty(shape), x.new_empty(shape)
             for start in range(0, x.shape[1], _KEYS_PER_UNIT):
                 rows = slice(start, start + _KEYS_PER_UNIT)
@@ -315,13 +318,13 @@ class SurvivalPFNBackend:
             x = torch.cat(parts, dim=1)
 
 
-def _keys_values(layer: TransformerEncoderLayer, x: Tensor) -> tuple[Tensor, Tensor]:
+def _keys_values(layer: Any, x: Tensor) -> tuple[Tensor, Tensor]:
     k, v = layer.kv_proj(layer.attn_norm(x)).chunk(2, dim=-1)
     return layer.k_norm(layer.k_norm(_split_heads(layer, k))), _split_heads(layer, v)
 
 
 def _attend(
-    layer: TransformerEncoderLayer,
+    layer: Any,
     x: Tensor,
     k: Tensor,
     v: Tensor,
@@ -335,7 +338,7 @@ def _attend(
         attended = F.scaled_dot_product_attention(q, k, v)
     else:
         pairs = x.shape[1] * k.shape[2]
-        heads = max(1, min(layer.num_heads, layer.num_heads * _PAIRS_PER_UNIT // pairs))
+        heads = max(1, min(layer.heads, layer.heads * _PAIRS_PER_UNIT // pairs))
         parts = []
         for part in zip(*(t.split(heads, dim=1) for t in (q, k, v)), strict=True):
             if parts:
@@ -346,8 +349,18 @@ def _attend(
     return x + layer.ff_norm(layer.out_proj(attended + ff * F.silu(gate)))
 
 
-def _split_heads(layer: TransformerEncoderLayer, x: Tensor) -> Tensor:
-    return x.unflatten(-1, (layer.num_heads, layer.head_dim)).transpose(1, 2)
+def _split_heads(layer: Any, x: Tensor) -> Tensor:
+    return x.unflatten(-1, (layer.heads, layer.channels)).transpose(1, 2)
+
+
+def _log_normal(mean: Tensor, std: Tensor) -> tuple[Tensor, Tensor]:
+    """The mean and standard deviation of the logarithm of a log-normal variable that has
+    these."""
+    log_mean = mean.log()
+    # The logarithm of 1 + (std / mean)^2, whose square could overflow.
+    variance = torch.logaddexp(torch.zeros_like(mean), 2 * (std.log() - log_mean))
+    smallest = math.sqrt(torch.finfo(torch.float32).tiny)
+    return log_mean - 0.5 * variance, variance.sqrt().clamp(min=smallest)
 
 
 def _in_range(x: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -368,12 +381,6 @@ def _check(spec: ContextSpec) -> None:
 def load(model_id: str) -> SurvivalPFNBackend:
     if model_id != MODEL_ID:
         raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")
-    path = hf_hub_download(_REPO, _FILE, revision=_REVISION)
-    checkpoint = torch.load(path, weights_only=True, map_location="cpu")
-    # Building the network draws initial weights from the global generator.
-    with torch.random.fork_rng(devices=[]):
-        model = InContextModel.load(
-            checkpoint["model_state_dict"], checkpoint["model_config"]
-        )
-    store_by_column(model)
-    return SurvivalPFNBackend(model)
+    network = survivalpfn_network.load(_REPO, _FILE, _REVISION, EPS)
+    store_by_column(network)
+    return SurvivalPFNBackend(network)

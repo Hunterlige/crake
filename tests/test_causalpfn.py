@@ -23,6 +23,7 @@ from crake.api import (
 )
 from crake.models import causalpfn
 from crake.models.causalpfn import CausalPFNBackend, FittedCausalPFN
+from crake.models.survivalpfn_network import Network
 
 type Floats = npt.NDArray[Any]
 
@@ -63,12 +64,26 @@ def compiled(request: pytest.FixtureRequest) -> bool:
 
 @pytest.fixture(scope="module")
 def small(network: InContextModel, compiled: bool) -> CausalPFNBackend:
-    return parity.load_path(lambda: CausalPFNBackend(network), compiled=compiled)
+    config = {
+        **network.model_config["model"],
+        "emsize": 32,
+        "nhid_factor": 2,
+        "max_num_classes": 10,
+        "max_num_features": 12,
+    }
+    ours = Network(config, causalpfn.EPS)
+    ours.load_state_dict(network.model.state_dict())
+    return parity.load_path(lambda: CausalPFNBackend(ours), compiled=compiled)
 
 
 @pytest.fixture(scope="module")
 def real(compiled: bool) -> CausalPFNBackend:
     return parity.load_path(lambda: causalpfn.load("causalpfn-v0"), compiled=compiled)
+
+
+@pytest.fixture(scope="module")
+def checkpoint() -> str:
+    return hf_hub_download(causalpfn.REPO, causalpfn.FILE, revision=causalpfn.REVISION)
 
 
 def table(rows: int, seed: int, *, missing: bool = True) -> pa.Table:
@@ -159,21 +174,24 @@ def test_matches_the_uncached_network(
 
 @pytest.mark.weights
 @pytest.mark.parametrize("queries", [1, 100])
-def test_real_weights_match_the_uncached_network(real: CausalPFNBackend, queries: int):
+def test_real_weights_match_the_uncached_network(
+    real: CausalPFNBackend, checkpoint: str, queries: int
+):
+    weights = torch.load(checkpoint, weights_only=True)
+    network = InContextModel.load(weights["model_state_dict"], weights["model_config"])
     rows, asked = table(600, 1), table(queries, 2)
     fitted = real.fit(context(rows), nothing)
-    expected = upstream(real._model, rows, asked)
+    expected = upstream(network, rows, asked)
     actual = answers(real, fitted, asked)
     assert np.ptp(expected) > 10
     np.testing.assert_allclose(actual, expected, rtol=0, atol=TOLERANCE)
 
 
 @pytest.mark.weights
-def test_matches_the_upstream_estimator(real: CausalPFNBackend):
+def test_matches_the_upstream_estimator(real: CausalPFNBackend, checkpoint: str):
     # Upstream's estimator refuses missing values.
     rows, asked = table(600, 3, missing=False), table(100, 4, missing=False)
-    path = hf_hub_download(causalpfn.REPO, causalpfn.FILE, revision=causalpfn.REVISION)
-    estimator = CATEEstimator(device="cpu", model_path=path, calibrate=False)
+    estimator = CATEEstimator(device="cpu", model_path=checkpoint, calibrate=False)
     estimator.fit(
         matrix(rows),
         rows["treated"].to_numpy().astype(np.float64),

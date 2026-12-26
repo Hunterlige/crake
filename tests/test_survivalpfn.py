@@ -13,6 +13,7 @@ from survivalpfn.models import InContextModel, TabDPTLongContextModel
 from crake.api import ColumnType, ContextSpec, InvalidRequestError, Task
 from crake.models import survivalpfn
 from crake.models.survivalpfn import SurvivalPFNBackend
+from crake.models.survivalpfn_network import Network
 from crake.survival import survival_at
 
 # For tables where float32 loses more: on the 2 context rows below, PyTorch is 1.1e-5 from
@@ -68,15 +69,26 @@ def tiny_pair(path):
             num_features=100,
             nbins=7,
         )
+    config = {
+        "emsize": 32,
+        "nhid_factor": 1,
+        "nhead": 2,
+        "nlayers": 3,
+        "max_num_features": 100,
+        "max_num_classes": 10,
+        "nbins": 7,
+    }
     model = InContextModel(
         net,
-        model_config={"model": {"max_num_features": 100, "nbins": 7}},
+        model_config={"model": config},
         query_strategy="both",
         time_transform="lognormal",
     )
     upstream = SurvivalEstimator(device="cpu", model_path=None, icl_model=model)
+    ours = Network(config, survivalpfn.EPS)
+    ours.load_state_dict(net.state_dict())
     backend = parity.load_path(
-        lambda: SurvivalPFNBackend(model), compiled=path == "compiled"
+        lambda: SurvivalPFNBackend(ours), compiled=path == "compiled"
     )
     return backend, upstream
 

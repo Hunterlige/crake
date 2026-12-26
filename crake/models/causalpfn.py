@@ -20,16 +20,13 @@ Differences from upstream's `CATEEstimator`:
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
-from causalpfn.models import InContextModel
-from causalpfn.models.model import maskmean, maskstd
-from huggingface_hub import hf_hub_download
 from torch import Tensor
 
 from crake.api import (
@@ -41,6 +38,8 @@ from crake.api import (
     TreatmentEffectResult,
 )
 from crake.backend import Checkpoint
+from crake.models import survivalpfn_network
+from crake.models.survivalpfn_network import Network, masked_mean, masked_std
 from crake.native import survivalpfn as native
 from crake.tables import FeatureEncoder, floats
 from crake.weights import store_by_column
@@ -49,6 +48,8 @@ MODEL_ID = "causalpfn-v0"
 REPO = "vdblm/causalpfn"
 FILE = "causalpfn_v0.pt"
 REVISION = "83aad07da1cb077cfda4236878a1b07dc9f72a54"
+
+EPS = 1e-6
 
 # Upstream's default `max_context_length`, the most rows it shows the network at once.
 MAX_CONTEXT_ROWS = 4096
@@ -70,12 +71,12 @@ class Normalizer:
     @classmethod
     def fit(cls, x: Tensor) -> "Normalizer":
         present = ~torch.isnan(x)
-        mean = maskmean(x, present, dim=0)
-        std = maskstd(x, present, dim=0) + 1e-6
+        mean = masked_mean(x, present)
+        std = masked_std(x, present) + EPS
         x = (x - mean) / std
-        center = maskmean(x, present, dim=0)
-        inliers = present & ((x - center).abs() <= 10 * maskstd(x, present, dim=0))
-        cutoff = 10 * maskstd(x, inliers, dim=0)
+        center = masked_mean(x, present)
+        inliers = present & ((x - center).abs() <= 10 * masked_std(x, present))
+        cutoff = 10 * masked_std(x, inliers)
         return cls(mean=mean, std=std, low=center - cutoff, high=center + cutoff)
 
     def __call__(self, x: Tensor) -> Tensor:
@@ -103,11 +104,14 @@ class FittedCausalPFN:
 
 
 class CausalPFNBackend:
-    def __init__(self, model: InContextModel) -> None:
-        self._model = model.eval()
+    def __init__(self, network: Network) -> None:
+        self._net = network
         # Typed as Any because attributes of a torch module are Tensor | Module.
-        self._net: Any = model.model
-        self._layers: list[Any] = list(self._net.transformer_encoder)
+        self._layers: list[Any] = [*network.transformer_encoder]
+        device = network.encoder.weight.device
+        # In standard deviations of the outcome.
+        edges = torch.linspace(-10, 10, network.bins + 1, device=device)
+        self._bin_centers = edges[:-1] + 0.5 * (edges[1] - edges[0])
         self._loops = native.load("CausalPFN", self._layers)
         self._info = ModelInfo(
             id=MODEL_ID,
@@ -115,7 +119,7 @@ class CausalPFNBackend:
             default_num_estimators=1,
             max_context_rows=MAX_CONTEXT_ROWS,
             # The network's input width, less the treatment.
-            max_features=self._net.num_features - 1,
+            max_features=self._net.features - 1,
         )
 
     @property
@@ -145,7 +149,7 @@ class CausalPFNBackend:
         features = _finite(encoder, encoder.encode(spec.rows))
         x = torch.cat([t[:, None], self._tensor(features[order])], 1)
 
-        shift, scale = self._outcome_scales(t, y)
+        shift, scale = _outcome_scales(t, y)
         if not (shift.isfinite().all() and scale.isfinite().all()):
             raise InvalidRequestError(
                 f"column {spec.target!r} holds values that are missing, infinite or "
@@ -197,11 +201,11 @@ class CausalPFNBackend:
                 self._layers, fitted.keys_and_values, strict=True
             ):
                 state = state + _residual(layer, layer.attn_norm(state), keys, values)
-        # The head's first outputs are for classification.
         hidden, activation, out = self._net.head
-        logits = F.linear(activation(hidden(state)), out.weight[-self._net.nbins :])
+        weight = cast(Tensor, out.weight)[-self._net.bins :]
+        logits = F.linear(activation(hidden(state)), weight)
         logits = 30 * torch.tanh(logits / (7.5 * state.shape[-1] ** 0.5))
-        mean = self._model._predict_mean(logits)
+        mean = (logits.softmax(-1) * self._bin_centers).sum(-1)
         return (mean.view(2, -1) * fitted.scale + fitted.shift).cpu().numpy()
 
     def _run_context(
@@ -231,12 +235,6 @@ class CausalPFNBackend:
             narrow = values.astype(np.float32)
         return torch.from_numpy(narrow).to(self._net.encoder.weight.device)
 
-    def _outcome_scales(self, t: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
-        shift0, scale0, shift1, scale1 = self._model._get_y0_y1_shift_scale(
-            t[None], y[None]
-        )
-        return torch.cat([shift0, shift1]), torch.cat([scale0, scale1])
-
     def _embed(self, x: Tensor) -> Tensor:
         # Upstream pads x with zeros to the network's width; those weights add nothing.
         encoder = self._net.encoder
@@ -247,16 +245,9 @@ class CausalPFNBackend:
 def load(model_id: str) -> CausalPFNBackend:
     if model_id != MODEL_ID:
         raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")
-    path = hf_hub_download(REPO, FILE, revision=REVISION)
-    checkpoint = torch.load(path, weights_only=True, map_location="cpu")
-    # Building the network draws initial weights from the global generator.
-    with torch.random.fork_rng(devices=[]):
-        model = InContextModel.load(
-            model_state=checkpoint["model_state_dict"],
-            model_config=checkpoint["model_config"],
-        )
-    store_by_column(model)
-    return CausalPFNBackend(model.requires_grad_(False))
+    network = survivalpfn_network.load(REPO, FILE, REVISION, EPS)
+    store_by_column(network)
+    return CausalPFNBackend(network)
 
 
 def _finite(
@@ -269,6 +260,15 @@ def _finite(
 def _refuse(encoder: FeatureEncoder, bad: npt.NDArray[np.bool_], what: str) -> None:
     if names := [n for n, b in zip(encoder.features, bad, strict=True) if b]:
         raise InvalidRequestError(f"features {names} hold {what}")
+
+
+def _outcome_scales(t: Tensor, y: Tensor) -> tuple[Tensor, Tensor]:
+    """The mean and standard deviation of each arm's outcomes, each [2, 1]."""
+    arms = torch.stack([t == 0, t == 1]).to(y.dtype)
+    rows = arms.sum(1, keepdim=True)
+    mean = (y * arms).sum(1, keepdim=True) / rows
+    variance = ((y - mean) ** 2 * arms).sum(1, keepdim=True) / rows
+    return mean, variance.sqrt() + 1e-20
 
 
 # Upstream's `TransformerEncoderLayer.forward`, split at its context cache.
@@ -291,4 +291,4 @@ def _residual(layer: Any, normed: Tensor, keys: Tensor, values: Tensor) -> Tenso
 
 
 def _heads(layer: Any, x: Tensor) -> Tensor:
-    return x.view(1, len(x), layer.num_heads, layer.head_dim).transpose(1, 2)
+    return x.view(1, len(x), layer.heads, layer.channels).transpose(1, 2)

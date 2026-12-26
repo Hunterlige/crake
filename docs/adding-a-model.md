@@ -199,7 +199,7 @@ A model that comes from a library needs one more test, and it matters most: **th
 
 | Module | What it shows |
 | --- | --- |
-| `causalpfn.py` | The shortest. It keeps each layer's keys and values, and runs the library's layers on them. |
+| `causalpfn.py` | The shortest. It keeps each layer's keys and values, and runs the layers on them. |
 | `survivalpfn.py` | The same, with checkpoints inside a layer for large contexts. |
 | `tabdpt.py` | Several estimators in one pass, and a forward pass of its own. |
 | `tabicl.py` | A network and preprocessing of its own, held against the original library in the tests only. |

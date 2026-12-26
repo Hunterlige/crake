@@ -6,10 +6,6 @@ import numpy as np
 import parity
 import pyarrow as pa
 import pytest
-import torch
-
-pytest.importorskip("causalpfn")
-pytest.importorskip("survivalpfn")
 
 from crake.api import ColumnType, ContextSpec, Task
 from crake.models import causalpfn, survivalpfn
@@ -62,13 +58,6 @@ def test_a_fit_can_be_interrupted(paths, model):
 class Exact:
     def __init__(self, layers):
         self._layers: list[Any] = [copy.deepcopy(layer).double() for layer in layers]
-        for layer in self._layers:
-            for name in ("attn_norm", "q_norm", "k_norm", "ff_norm"):
-                # The libraries' own norms compute in float32 whatever they are given.
-                ours = getattr(layer, name)
-                norm = torch.nn.RMSNorm(ours.weight.shape, eps=ours.eps)
-                norm.weight = ours.weight
-                setattr(layer, name, norm)
 
     def fit(self, x, checkpoint):
         x = x.double()[None]
