@@ -29,21 +29,7 @@ clf.fit(X_train, y_train)  # the server processes the table once
 clf.predict_proba(X_new)  # sends and computes only the new rows
 ```
 
-**Why it is fast**
-
-- **The table is processed once.** Each new row reads what the fit kept, and the labeled rows do not run again.
-- **Callers share the work.** Questions about the same table that wait at the same time run as one call.
-- **A long fit does not block the others.** Predictions run beside it, on their own thread, and between the batches of a large prediction.
-
-It changes the speed, not the answers: they equal those of the libraries the models come from, up to rounding. The tests check this, and each module in `crake/models/` lists its exceptions. TabICL runs on NVIDIA's `sdm`, so it matches `sdm` and not the authors' `tabicl` package, which orders its ensembles differently.
-
-**When not to use it**
-
-- **You ask once per table.** Then nothing is reused, and the model's own library is simpler.
-- **You have one caller, and a library that keeps its context itself**, as `sdm` and `tabicl` can. Without the compiled loops, Crake is no faster for that caller ([benchmarks](#benchmarks)).
-- **You need a GPU.** Crake runs on CPUs only so far.
-- **Your table is very large.** Every labeled row is read again for each prediction, and each model has a [limit](#models).
-- **You need something stable.** The API may still change.
+Crake changes the speed, not the answers: they equal those of the libraries the models come from, up to rounding. The tests check this, and each module in `crake/models/` lists its exceptions. TabICL runs on NVIDIA's `sdm`, so it matches `sdm` and not the authors' `tabicl` package, which orders its ensembles differently.
 
 ## Installation
 
@@ -53,13 +39,7 @@ pip install "crake[server,client,sdm]"
 
 Needs Python 3.13 or later. Each model family has its own extra, listed under [Models](#models); `sdm` is the one for Kumo-Tabular and TabICL.
 
-On an Apple silicon Mac with macOS 15 or later and [Rust](https://rustup.rs), build Crake during the install to get its [compiled loops](native/README.md), for every model except TabPFN:
-
-```bash
-pip install --no-binary crake "crake[server,client,sdm]"
-```
-
-Everywhere else, models run on PyTorch, with the same answers up to rounding.
+On Apple silicon Macs with macOS 15 or later, every model except TabPFN runs on [compiled loops](native/README.md). Everywhere else, models run on PyTorch, with the same answers up to rounding.
 
 ## Quickstart
 

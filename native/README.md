@@ -9,7 +9,7 @@ The models' networks in Rust, in place of PyTorch's operations. Answers stay the
 | TabICL | PyTorch | PyTorch |
 | SurvivalPFN, CausalPFN | PyTorch | PyTorch |
 
-They run on Apple silicon with macOS 15 or later. Elsewhere, or where the package was installed without Rust, models run on PyTorch, and a single line in the log says so.
+They run on Apple silicon with macOS 15 or later. Elsewhere, or where the package was built from source without Rust, models run on PyTorch, and a single line in the log says so.
 
 `CRAKE_NATIVE` forces a path when a model loads: `0` is PyTorch, and `1` fails where the network can't run compiled. For a network that isn't written yet, `1` changes nothing.
 
