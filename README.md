@@ -9,15 +9,15 @@
 A fast inference engine for tabular foundation models, which predict from a table of labeled rows without training on it.
 
 <p align="center">
-  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 3.0 to 3.9 times faster than sdm, fits 2.5 to 3.4 times faster, and serves 8 callers 10 to 11 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
+  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 4.8 to 6.2 times faster than sdm, fits 3.1 to 4.0 times faster, and serves 8 callers 14 to 15 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
 </p>
 
 <p align="center">
   <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="#benchmarks">Details</a>.</i>
 </p>
 
-- ⚡️ 3x faster predictions than `sdm`
-- 👥 About 10x the requests of `sdm` with 8 callers
+- ⚡️ About 5x faster predictions than `sdm`
+- 👥 About 14x the requests of `sdm` with 8 callers
 - 🎯 Same answers as the libraries the models run on, up to rounding
 - 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
 - 🐍 Installable via `pip`, with a scikit-learn client
