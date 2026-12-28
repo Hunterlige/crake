@@ -7,9 +7,9 @@
 //! Adapted from structured-data-models (Apache-2.0) and rewritten in Rust; see
 //! THIRD_PARTY_NOTICES.md.
 
-use crate::blas::{Matrix, multiply};
+use crate::blas::Matrix;
 use crate::ops::*;
-use crate::team::{Scratch, Shared, share, share_queries};
+use crate::team::{Crew, Scratch, Shared, share, share_queries, with_crew};
 use std::ptr::null;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
@@ -48,6 +48,8 @@ pub struct Block {
     pub stored_heads: usize,
     /// Kumo's norms, and not TabICL's.
     rms: bool,
+    /// Whether the weights are as `ops::Weight` packs them.
+    packed: bool,
 }
 
 /// Cosines and sines [tokens, channels / 2], by which row r turns as token `r % tokens`.
@@ -58,20 +60,34 @@ pub struct Rotation {
     pub tokens: usize,
 }
 
-/// out = x * weight + bias
-unsafe fn affine(
+/// `affine` in a few jobs, each of which writes some of the outputs.
+unsafe fn affine_shared(
     x: *const f32,
-    weight: *const f32,
+    weight: Weight,
     bias: *const f32,
     out: *mut f32,
-    n: usize,
-    inputs: usize,
-    outputs: usize,
+    (n, inputs, outputs): (usize, usize, usize),
+    then_gelu: bool,
+    crew: &Crew,
+    scratch: Scratch,
 ) {
-    for r in 0..n {
-        std::ptr::copy_nonoverlapping(bias, out.add(r * outputs), outputs);
-    }
-    linear(x, weight, 1.0, out, n, inputs, outputs);
+    // Whole panels of the weight.
+    let some = outputs.div_ceil(crew.threads).next_multiple_of(COLUMNS);
+    let shared = Shared::new((x, weight, bias, out));
+    crew.share(outputs.div_ceil(some), scratch, |j, scratch| {
+        let (x, weight, bias, out) = shared.get();
+        let from = j * some;
+        let count = some.min(outputs - from);
+        let (weight, bias) = (weight.from(from), bias.add(from));
+        let out = Matrix {
+            at: out.add(from),
+            step: outputs,
+        };
+        affine_part(x, weight, bias, out, n, inputs, count, scratch);
+        if then_gelu {
+            (0..n).for_each(|r| gelu(out.at.add(r * outputs), count));
+        }
+    });
 }
 
 impl Block {
@@ -91,10 +107,29 @@ impl Block {
         }
     }
 
+    /// No query of a head is longer than this. Infinite where nothing says so.
+    pub unsafe fn query_length(&self) -> f32 {
+        if !self.rms {
+            return f32::INFINITY;
+        }
+        // 1 + tanh is 2 at most.
+        let gate = if self.gate_up.is_null() { 1.0 } else { 2.0 };
+        let mut factor = 1.0;
+        if !self.factor.is_null() {
+            factor = (0..self.width).fold(0.0f32, |most, i| most.max((*self.factor.add(i)).abs()));
+        }
+        ((self.width / self.heads) as f32).sqrt() * gate * factor
+    }
+
     /// Floats that any method takes for `n` rows that read `rows` others.
     pub fn scratch(&self, n: usize, rows: usize) -> usize {
         let gate = if self.gate_up.is_null() { 0 } else { GATE };
-        n * (5 * self.width + self.heads * gate) + attend_scratch(n, self.sizes(rows))
+        n * (5 * self.width + self.heads * gate)
+            + attend_scratch(n, self.sizes(rows)).max(affine_scratch(2 * self.width))
+    }
+
+    fn weight(&self, at: *const f32, inputs: usize, outputs: usize) -> Weight {
+        Weight::new(at, self.packed, inputs, outputs)
     }
 
     unsafe fn norm(
@@ -134,16 +169,34 @@ impl Block {
         let (d, heads) = (self.width, self.heads);
         let h = scratch.take(n * d);
         self.norm(x, self.q_gain, self.q_bias, h, n);
-        affine(h, self.q_proj, self.q_proj_bias, q, n, d, d);
+        affine(
+            h,
+            self.weight(self.q_proj, d, d),
+            self.q_proj_bias,
+            q,
+            n,
+            d,
+            d,
+            scratch,
+        );
         self.shape_heads(q, n, heads, turn);
         if !self.gate_up.is_null() {
             // The gate reads the queries before any scaling.
             let (gate, up) = (h, scratch.take(n * heads * GATE));
             let c = d / heads;
-            affine(q, self.gate_up, self.gate_up_bias, up, n * heads, c, GATE);
+            affine(
+                q,
+                self.weight(self.gate_up, c, GATE),
+                self.gate_up_bias,
+                up,
+                n * heads,
+                c,
+                GATE,
+                scratch,
+            );
             gelu(up, n * heads * GATE);
-            let (weight, bias) = (self.gate_down, self.gate_down_bias);
-            affine(up, weight, bias, gate, n * heads, GATE, c);
+            let (weight, bias) = (self.weight(self.gate_down, GATE, c), self.gate_down_bias);
+            affine(up, weight, bias, gate, n * heads, GATE, c, scratch);
             times_one_plus_tanh(q, gate, n * d);
         }
         if !self.factor.is_null() {
@@ -176,16 +229,9 @@ impl Block {
         ];
         for (from, to_side, is_key) in side {
             let out = scratch.take(n * stored);
-            for r in 0..n {
-                let bias = self.kv_proj_bias.add(from);
-                std::ptr::copy_nonoverlapping(bias, out.add(r * stored), stored);
-            }
-            let weight = Matrix {
-                at: self.kv_proj.add(from),
-                step: 2 * stored,
-            };
-            let sizes = (n, d, stored);
-            multiply(1.0, dense(h, d), weight, 1.0, dense(out, stored), sizes, 1);
+            let weight = self.weight(self.kv_proj, d, 2 * stored).from(from);
+            let bias = self.kv_proj_bias.add(from);
+            affine(h, weight, bias, out, n, d, stored, scratch);
             if is_key {
                 self.shape_heads(out, n, self.stored_heads, turn);
                 store_keys(out, stored, to_side, first, n, to.sizes);
@@ -199,13 +245,40 @@ impl Block {
     pub unsafe fn finish(&self, x: *mut f32, read: *const f32, n: usize, mut scratch: Scratch) {
         let d = self.width;
         let h = scratch.take(n * d);
-        affine(read, self.out_proj, self.out_proj_bias, h, n, d, d);
+        affine(
+            read,
+            self.weight(self.out_proj, d, d),
+            self.out_proj_bias,
+            h,
+            n,
+            d,
+            d,
+            scratch,
+        );
         add(x, h, n * d);
         let up = scratch.take(2 * n * d);
         self.norm(x, self.ff_gain, self.ff_bias, h, n);
-        affine(h, self.up, self.up_bias, up, n, d, 2 * d);
+        affine(
+            h,
+            self.weight(self.up, d, 2 * d),
+            self.up_bias,
+            up,
+            n,
+            d,
+            2 * d,
+            scratch,
+        );
         gelu(up, 2 * n * d);
-        affine(up, self.down, self.down_bias, h, n, 2 * d, d);
+        affine(
+            up,
+            self.weight(self.down, 2 * d, d),
+            self.down_bias,
+            h,
+            n,
+            2 * d,
+            d,
+            scratch,
+        );
         add(x, h, n * d);
     }
 
@@ -215,14 +288,96 @@ impl Block {
         x: *mut f32,
         n: usize,
         context: Context,
-        threads: usize,
+        crew: &Crew,
         mut scratch: Scratch,
     ) {
-        let q = scratch.take(n * self.width);
-        let read = scratch.take(n * self.width);
-        self.queries(x, n, None, q, scratch);
-        self.read(q, context, read, n, threads, scratch);
-        self.finish(x, read, n, scratch);
+        let d = self.width;
+        let q = scratch.take(n * d);
+        let read = scratch.take(n * d);
+        if crew.threads == 1 {
+            self.queries(x, n, None, q, scratch);
+            self.read(q, context, read, n, 1, scratch);
+            self.finish(x, read, n, scratch);
+            return;
+        }
+        let h = q;
+        self.norm(x, self.q_gain, self.q_bias, h, n);
+        let shared = Shared::new((self, h.cast_const(), context, read));
+        // Heads that read the same keys do so together, unless that leaves threads idle.
+        let mut group = queries_together(context.sizes);
+        if self.heads / group < crew.threads {
+            group = 1;
+        }
+        crew.share(self.heads / group, scratch, |j, scratch| {
+            let (block, h, context, read) = shared.get();
+            block.run_heads(j * group, group, h, n, context, read, scratch);
+        });
+        // The steps of `finish`.
+        let up = scratch.take(2 * n * d);
+        let (weight, bias) = (self.weight(self.out_proj, d, d), self.out_proj_bias);
+        affine_shared(read, weight, bias, h, (n, d, d), false, crew, scratch);
+        add(x, h, n * d);
+        self.norm(x, self.ff_gain, self.ff_bias, h, n);
+        let sizes = (n, d, 2 * d);
+        let weight = self.weight(self.up, d, 2 * d);
+        affine_shared(h, weight, self.up_bias, up, sizes, true, crew, scratch);
+        let sizes = (n, 2 * d, d);
+        let (weight, bias) = (self.weight(self.down, 2 * d, d), self.down_bias);
+        affine_shared(up, weight, bias, h, sizes, false, crew, scratch);
+        add(x, h, n * d);
+    }
+
+    /// `queries` and `read` for one head of normed rows h [n, width], or all that read the
+    /// same keys, without a rotation.
+    unsafe fn run_heads(
+        &self,
+        head: usize,
+        heads: usize,
+        h: *const f32,
+        n: usize,
+        context: Context,
+        read: *mut f32,
+        mut scratch: Scratch,
+    ) {
+        let (d, c) = (self.width, self.width / self.heads);
+        let (from, wide, all) = (head * c, heads * c, n * heads);
+        let q = scratch.take(n * wide);
+        let weight = self.weight(self.q_proj, d, d).from(from);
+        affine(
+            h,
+            weight,
+            self.q_proj_bias.add(from),
+            q,
+            n,
+            d,
+            wide,
+            scratch,
+        );
+        if self.rms {
+            rms_norm(q, null(), HEAD_NORM_EPS, 1.0, q, all, c);
+        }
+        if !self.gate_up.is_null() {
+            let (gate, up) = (scratch.take(n * wide), scratch.take(all * GATE));
+            let weight = self.weight(self.gate_up, c, GATE);
+            affine(q, weight, self.gate_up_bias, up, all, c, GATE, scratch);
+            gelu(up, all * GATE);
+            let weight = self.weight(self.gate_down, GATE, c);
+            affine(up, weight, self.gate_down_bias, gate, all, GATE, c, scratch);
+            times_one_plus_tanh(q, gate, n * wide);
+        }
+        if !self.factor.is_null() {
+            for i in 0..n * wide {
+                *q.add(i) *= *self.factor.add(from + i % wide);
+            }
+        }
+        let scale = 1.0 / (c as f32).sqrt();
+        let out = read.add(from);
+        if heads > 1 {
+            let stored = head / heads..head / heads + 1;
+            attend_together(q, wide, context, stored, scale, out, d, n, scratch);
+            return;
+        }
+        attend_head(head, q, c, context, scale, null(), out, d, n, scratch);
     }
 
     /// Attention of the `queries` q [n, width].
@@ -300,7 +455,11 @@ pub unsafe extern "C" fn sdm_block_run(
             values,
             sizes,
         };
-        let x = x.add(some.first * block.width);
-        block.run(x, some.rows, context, some.threads, scratch);
+        let x = Shared::new(x.add(some.first * block.width));
+        let context = Shared::new(context);
+        let needs = block.scratch(some.rows, context.get().sizes.rows);
+        with_crew(some.threads, needs, |crew| {
+            block.run(x.get(), some.rows, context.get(), crew, scratch);
+        });
     });
 }

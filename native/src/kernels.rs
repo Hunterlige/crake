@@ -76,11 +76,12 @@ pub unsafe fn gelu4(x: float32x4_t) -> float32x4_t {
     vfmaq_f32(vmulq_n_f32(x, 0.5), size, vmulq_f32(m, p))
 }
 
-/// 1 + tanh(x), as 2 / (1 + e^-2x).
+/// 1 + tanh(x), as 1 / (1/2 + 2^(-2 log2(e) x - 1)).
 #[inline(always)]
 pub unsafe fn one_plus_tanh4(x: float32x4_t) -> float32x4_t {
-    let e = exp4(vminq_f32(vmulq_n_f32(x, -2.0), vdupq_n_f32(88.0)));
-    vdivq_f32(vdupq_n_f32(2.0), vaddq_f32(vdupq_n_f32(1.0), e))
+    let u = vfmaq_n_f32(vdupq_n_f32(-1.0), x, -2.0 * std::f32::consts::LOG2_E);
+    let u = vminq_f32(vmaxq_f32(u, vdupq_n_f32(-126.0)), vdupq_n_f32(127.0));
+    vdivq_f32(vdupq_n_f32(1.0), vaddq_f32(vdupq_n_f32(0.5), exp2_4(u)))
 }
 
 /// 2^x for -126 <= x < 128, within 3e-7 of it. Faster than `exp4`, and its reduction is
@@ -146,14 +147,71 @@ pub unsafe fn softmax_row(s: *mut f32, n: usize) -> f32 {
     sum
 }
 
+/// `softmax_row`, or without the largest score as in `softmax_safe_panel`, into `to`: every
+/// four scores start `step` floats after the four before. `to` may be `s` for a step of 4.
+pub unsafe fn softmax_fours_of<const SAFE: bool>(
+    s: *const f32,
+    n: usize,
+    to: *mut f32,
+    step: usize,
+) -> f32 {
+    let (blocks, fours) = (n / 16 * 16, n / 4 * 4);
+    let mut top = vdupq_n_f32(0.0);
+    if !SAFE {
+        let mut tops = [vdupq_n_f32(f32::NEG_INFINITY); 4];
+        for i in (0..blocks).step_by(16) {
+            for j in 0..4 {
+                tops[j] = vmaxq_f32(tops[j], vld1q_f32(s.add(i + 4 * j)));
+            }
+        }
+        let tops = tops.into_iter().map(|t| vmaxvq_f32(t));
+        let rest = (blocks..n).map(|i| *s.add(i));
+        top = vdupq_n_f32(tops.chain(rest).fold(f32::NEG_INFINITY, f32::max));
+    }
+    let share = |x| if SAFE { exp2_4(x) } else { power(x, top) };
+    let mut sums = [vdupq_n_f32(0.0); 4];
+    for i in (0..blocks).step_by(16) {
+        for j in 0..4 {
+            let e = share(vld1q_f32(s.add(i + 4 * j)));
+            vst1q_f32(to.add((i / 4 + j) * step), e);
+            sums[j] = vaddq_f32(sums[j], e);
+        }
+    }
+    for i in (blocks..fours).step_by(4) {
+        let e = share(vld1q_f32(s.add(i)));
+        vst1q_f32(to.add(i / 4 * step), e);
+        sums[0] = vaddq_f32(sums[0], e);
+    }
+    let mut sum = sums.into_iter().map(|t| vaddvq_f32(t)).sum();
+    for i in fours..n {
+        let e = vgetq_lane_f32::<0>(share(vdupq_n_f32(*s.add(i))));
+        *to.add(i / 4 * step + i % 4) = e;
+        sum += e;
+    }
+    sum
+}
+
 /// Keys summed one after another before their sum joins the others', which keeps rounding
 /// from growing with the context.
 const SUMMED: usize = 256;
 
-/// The same for the first `rows` of 16 rows at once, laid out as a panel [n, 16]. Returns
-/// their sums, and 1 for each four that has none of them.
-pub unsafe fn softmax_panel(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
-    softmax_fours::<false>(p, n, rows)
+/// The same for the first `rows` of 16 rows at once, laid out as a panel [n, 16], whose keys
+/// may come in several blocks: `tops` are the largest scores before this one and become the
+/// largest so far, `sums` of what came before are kept up to date. Returns what to multiply
+/// the sums of products with earlier blocks by, unless that is 1 everywhere.
+pub unsafe fn softmax_panel(
+    p: *mut f32,
+    n: usize,
+    rows: usize,
+    tops: &mut [f32; 16],
+    sums: &mut [f32; 16],
+) -> Option<[f32; 16]> {
+    match rows.div_ceil(4) {
+        1 => softmax_of::<1>(p, n, tops, sums),
+        2 => softmax_of::<2>(p, n, tops, sums),
+        3 => softmax_of::<3>(p, n, tops, sums),
+        _ => softmax_of::<4>(p, n, tops, sums),
+    }
 }
 
 /// Base-2 scores within this of 0 need no largest one: 2^score, a sum of any number of them
@@ -162,50 +220,71 @@ pub const SAFE_SCORE: f32 = 60.0;
 
 /// `softmax_panel` for scores within `SAFE_SCORE` of 0: each becomes 2^score. That reads them
 /// once and not twice, and the shares are the same after the division.
-pub unsafe fn softmax_safe_panel(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
-    softmax_fours::<true>(p, n, rows)
-}
-
-unsafe fn softmax_fours<const SAFE: bool>(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
+pub unsafe fn softmax_safe_panel(p: *mut f32, n: usize, rows: usize, sums: &mut [f32; 16]) {
     match rows.div_ceil(4) {
-        1 => softmax_of::<1, SAFE>(p, n),
-        2 => softmax_of::<2, SAFE>(p, n),
-        3 => softmax_of::<3, SAFE>(p, n),
-        _ => softmax_of::<4, SAFE>(p, n),
+        1 => powers::<1>(p, n, sums, |x, _| exp2_4(x)),
+        2 => powers::<2>(p, n, sums, |x, _| exp2_4(x)),
+        3 => powers::<3>(p, n, sums, |x, _| exp2_4(x)),
+        _ => powers::<4>(p, n, sums, |x, _| exp2_4(x)),
     }
 }
 
 #[inline(always)]
-unsafe fn softmax_of<const F: usize, const SAFE: bool>(p: *mut f32, n: usize) -> [f32; 16] {
-    let mut tops = [vdupq_n_f32(f32::NEG_INFINITY); F];
-    if !SAFE {
-        for i in 0..n {
-            for j in 0..F {
-                tops[j] = vmaxq_f32(tops[j], vld1q_f32(p.add(16 * i + 4 * j)));
-            }
+unsafe fn softmax_of<const F: usize>(
+    p: *mut f32,
+    n: usize,
+    tops: &mut [f32; 16],
+    sums: &mut [f32; 16],
+) -> Option<[f32; 16]> {
+    let before: [_; F] = std::array::from_fn(|j| vld1q_f32(tops.as_ptr().add(4 * j)));
+    let mut now = before;
+    for i in 0..n {
+        for j in 0..F {
+            now[j] = vmaxq_f32(now[j], vld1q_f32(p.add(16 * i + 4 * j)));
         }
     }
-    let mut sums = [vdupq_n_f32(0.0); F];
+    let mut by = [1.0; 16];
+    for j in 0..F {
+        // `power` is not exactly 1 where nothing changes.
+        let same = vceqq_f32(before[j], now[j]);
+        let shrink = vbslq_f32(same, vdupq_n_f32(1.0), power(before[j], now[j]));
+        vst1q_f32(by.as_mut_ptr().add(4 * j), shrink);
+        vst1q_f32(tops.as_mut_ptr().add(4 * j), now[j]);
+    }
+    let rescale = by != [1.0; 16];
+    if rescale {
+        (0..4 * F).for_each(|r| sums[r] *= by[r]);
+    }
+    powers::<F>(p, n, sums, |x, j| power(x, now[j]));
+    rescale.then_some(by)
+}
+
+/// Replaces the scores by `f` of them and of their four's number, and adds up each row's.
+#[inline(always)]
+unsafe fn powers<const F: usize>(
+    p: *mut f32,
+    n: usize,
+    sums: &mut [f32; 16],
+    f: impl Fn(float32x4_t, usize) -> float32x4_t,
+) {
+    let mut total: [_; F] = std::array::from_fn(|j| vld1q_f32(sums.as_ptr().add(4 * j)));
     for start in (0..n).step_by(SUMMED) {
         let mut part = [vdupq_n_f32(0.0); F];
         for i in start..n.min(start + SUMMED) {
             for j in 0..F {
                 let at = p.add(16 * i + 4 * j);
-                let x = vld1q_f32(at);
-                let e = if SAFE { exp2_4(x) } else { power(x, tops[j]) };
+                let e = f(vld1q_f32(at), j);
                 vst1q_f32(at, e);
                 part[j] = vaddq_f32(part[j], e);
             }
         }
         for j in 0..F {
-            sums[j] = vaddq_f32(sums[j], part[j]);
+            total[j] = vaddq_f32(total[j], part[j]);
         }
     }
-    let mut out = [1.0; 16];
     for j in 0..F {
-        vst1q_f32(out.as_mut_ptr().add(4 * j), sums[j]);
+        vst1q_f32(sums.as_mut_ptr().add(4 * j), total[j]);
     }
-    out
 }
 
 #[cfg(test)]

@@ -5,10 +5,11 @@
 
 use crate::blas;
 use crate::ops::{MAX_ROWS, TOGETHER};
-use std::cell::Cell;
-use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
 /// Scratch memory that a thread keeps between calls, in lines of 64 bytes: 4 MiB.
 const KEPT_LINES: usize = 1 << 16;
@@ -35,8 +36,20 @@ struct Call<'a> {
 /// one. Each has `scratch` floats of memory to itself.
 pub fn share(threads: usize, jobs: usize, scratch: usize, job: impl Fn(usize, Scratch) + Sync) {
     let helpers = threads.min(jobs).saturating_sub(1);
+    with_helpers(helpers, jobs, scratch, &job, |call| call.work());
+}
+
+/// Has `helpers` threads work on a call while this one does `mine`, after which no job may be
+/// left to start.
+fn with_helpers(
+    helpers: usize,
+    jobs: usize,
+    scratch: usize,
+    job: &(dyn Fn(usize, Scratch) + Sync),
+    mine: impl FnOnce(&Call),
+) {
     let call = Call {
-        job: &job,
+        job,
         jobs,
         next: AtomicUsize::new(0),
         scratch,
@@ -51,7 +64,7 @@ pub fn share(threads: usize, jobs: usize, scratch: usize, job: impl Fn(usize, Sc
         worker.thread.unpark();
     }
     let before = blas::use_one_thread();
-    call.work();
+    mine(&call);
     blas::restore_threading(before);
     // No job is left, so those that have not woken up yet need not.
     for worker in &team {
@@ -59,8 +72,189 @@ pub fn share(threads: usize, jobs: usize, scratch: usize, job: impl Fn(usize, Sc
             call.helpers.fetch_sub(1, AcqRel);
         }
     }
-    wait_until(|| call.helpers.load(Acquire) == 0);
+    let left = || call.helpers.load(Acquire) == 0;
+    if !look(left) {
+        wait_until(left);
+    }
     IDLE.lock().unwrap().extend(team);
+}
+
+/// How long a thread of a crew looks for the next round before it sleeps. Waking it up takes
+/// about as long as a round of one query row does.
+const LOOK: Duration = Duration::from_micros(50);
+
+/// Threads that stay awake through the many short steps of one call, which take some 5 to 50
+/// microseconds each: less than it takes to wake a thread up.
+pub struct Crew<'a> {
+    rounds: Option<&'a Rounds>,
+    pub threads: usize,
+}
+
+/// Runs `main` on this thread, with a crew of `threads` that includes it. The others have
+/// `scratch` floats each.
+pub fn with_crew(threads: usize, scratch: usize, main: impl FnOnce(&Crew)) {
+    if threads <= 1 {
+        return main(&Crew::ALONE);
+    }
+    let rounds = Rounds::default();
+    let serve = |_: usize, scratch: Scratch| rounds.serve(scratch);
+    with_helpers(threads - 1, threads - 1, scratch, &serve, |_| {
+        main(&Crew {
+            rounds: Some(&rounds),
+            threads,
+        });
+        rounds.ticket.store(CLOSED, SeqCst);
+        rounds.wake();
+    });
+}
+
+impl Crew<'_> {
+    pub const ALONE: Crew<'static> = Crew {
+        rounds: None,
+        threads: 1,
+    };
+
+    /// Runs `job` for each of 0..jobs, in any order, and returns when all are done. This
+    /// thread's jobs get `scratch`. Only the thread that runs `with_crew`'s `main` may call it.
+    pub fn share(&self, jobs: usize, scratch: Scratch, job: impl Fn(usize, Scratch) + Sync) {
+        match self.rounds {
+            Some(rounds) if jobs > 1 => rounds.run(jobs, scratch, &job),
+            _ => (0..jobs).for_each(|j| job(j, scratch)),
+        }
+    }
+}
+
+type Job<'a> = &'a (dyn Fn(usize, Scratch) + Sync);
+
+/// The rounds of a crew, one after another. Nobody waits for a thread that has yet to arrive.
+#[derive(Default)]
+struct Rounds {
+    /// The round, its number of jobs and the next one of them. Whoever adds 1 to it while
+    /// there is a next one has that job, and the round then can't end before it is done.
+    ticket: Line128<AtomicU64>,
+    done: Line128<AtomicUsize>,
+    job: UnsafeCell<Option<Job<'static>>>,
+    /// Those that sleep until the next round or the end of this one.
+    sleepers: Mutex<Vec<Thread>>,
+    sleeping: AtomicUsize,
+}
+// Safety: only the holder of a job reads `job`, and it changes only while there is none.
+unsafe impl Sync for Rounds {}
+
+/// Keeps what other threads write out of a line, which has 128 bytes on Apple's CPUs.
+#[derive(Default)]
+#[repr(align(128))]
+struct Line128<T>(T);
+impl<T> std::ops::Deref for Line128<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+/// A bit of the ticket: no round follows.
+const CLOSED: u64 = 1 << 63;
+const JOBS: u32 = 16;
+const MOST_JOBS: u64 = (1 << JOBS) - 1;
+
+fn has_job(ticket: u64) -> bool {
+    ticket & MOST_JOBS < ticket >> JOBS & MOST_JOBS
+}
+
+impl Rounds {
+    fn run(&self, jobs: usize, scratch: Scratch, job: Job) {
+        assert!(jobs < 1 << (JOBS - 1), "too many jobs for a round");
+        // Safety: this returns only when every job is done, and nobody reads it after.
+        unsafe { *self.job.get() = Some(std::mem::transmute::<Job<'_>, Job<'static>>(job)) };
+        self.done.store(0, Relaxed);
+        let round = (self.ticket.load(Relaxed) >> (2 * JOBS)) + 1;
+        self.ticket
+            .store(round << (2 * JOBS) | (jobs as u64) << JOBS, SeqCst);
+        self.wake();
+        self.take_jobs(scratch);
+        self.wait(|| self.done.load(SeqCst) == jobs);
+    }
+
+    fn take_jobs(&self, scratch: Scratch) {
+        while has_job(self.ticket.load(Relaxed)) {
+            let ticket = self.ticket.fetch_add(1, AcqRel);
+            if !has_job(ticket) {
+                return;
+            }
+            // Safety: see `ticket`.
+            let job = unsafe { (*self.job.get()).unwrap() };
+            job((ticket & MOST_JOBS) as usize, scratch);
+            let jobs = ticket >> JOBS & MOST_JOBS;
+            if self.done.fetch_add(1, SeqCst) + 1 == jobs as usize {
+                self.wake();
+            }
+        }
+    }
+
+    fn serve(&self, scratch: Scratch) {
+        loop {
+            self.take_jobs(scratch);
+            if self.ticket.load(Acquire) & CLOSED != 0 {
+                return;
+            }
+            self.wait(|| {
+                let ticket = self.ticket.load(SeqCst);
+                ticket & CLOSED != 0 || has_job(ticket)
+            });
+        }
+    }
+
+    fn wait(&self, ready: impl Fn() -> bool) {
+        if look(&ready) {
+            return;
+        }
+        loop {
+            let mut sleepers = self.sleepers.lock().unwrap();
+            sleepers.push(thread::current());
+            self.sleeping.store(sleepers.len(), SeqCst);
+            drop(sleepers);
+            // Whoever makes it ready after this sees that someone sleeps.
+            if ready() {
+                return;
+            }
+            thread::park();
+            if ready() {
+                return;
+            }
+        }
+    }
+
+    fn wake(&self) {
+        if self.sleeping.load(SeqCst) == 0 {
+            return;
+        }
+        let sleepers = {
+            let mut sleepers = self.sleepers.lock().unwrap();
+            self.sleeping.store(0, SeqCst);
+            std::mem::take(&mut *sleepers)
+        };
+        sleepers.iter().for_each(Thread::unpark);
+    }
+}
+
+/// Whether it got ready within `LOOK`.
+fn look(ready: impl Fn() -> bool) -> bool {
+    for _ in 0..64 {
+        if ready() {
+            return true;
+        }
+        std::hint::spin_loop();
+    }
+    let start = Instant::now();
+    while start.elapsed() < LOOK {
+        for _ in 0..16 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+    }
+    ready()
 }
 
 /// Fewer query rows than this per thread cost more to share than they save: BLAS copies the
@@ -82,7 +276,10 @@ pub fn share_queries(
     }
     // Reading a pass's keys is worth a thread even for one row.
     let teams = threads.min((passes * rows / MIN_ROWS).max(passes)).max(1);
-    let mut block = (passes * rows).div_ceil(teams).min(rows).min(MAX_ROWS);
+    // Many threads finish closer together with smaller blocks, and few do better with the
+    // weights read less often.
+    let most = if teams > 4 { MAX_ROWS / 2 } else { MAX_ROWS };
+    let mut block = (passes * rows).div_ceil(teams).min(rows).min(most);
     if block > TOGETHER {
         block = block.next_multiple_of(TOGETHER);
     }
@@ -225,6 +422,39 @@ impl<P: Copy> Shared<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_crew_runs_every_job_of_every_round_once() {
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    for call in 0..300 {
+                        let mut own = vec![0.0f32; 64];
+                        let own = Shared::new(own.as_mut_ptr());
+                        with_crew(1 + call % 7, 64, |crew| {
+                            for round in 0..50 {
+                                if round % 25 == 24 {
+                                    // Some of them fall asleep, or arrive only now.
+                                    thread::sleep(Duration::from_micros(call as u64 % 100));
+                                }
+                                let jobs = round % 11;
+                                let runs: Vec<AtomicUsize> = (0..jobs).map(|_| 0.into()).collect();
+                                let scratch = Scratch {
+                                    at: own.get(),
+                                    left: 64,
+                                };
+                                crew.share(jobs, scratch, |j, mut scratch| {
+                                    unsafe { scratch.take(64).write_bytes(1, 64) };
+                                    runs[j].fetch_add(1, Relaxed);
+                                });
+                                assert!(runs.iter().all(|r| r.load(Relaxed) == 1));
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn every_job_runs_once_even_when_calls_overlap() {

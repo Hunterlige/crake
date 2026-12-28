@@ -23,7 +23,7 @@ use crate::blas::multiply;
 use crate::kernels::softmax_row;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::team::{Scratch, Shared, share};
+use crate::team::{Crew, Scratch, Shared, share};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::f32::consts::LOG2_E;
@@ -838,7 +838,9 @@ pub unsafe extern "C" fn tabicl_fit_rows(
         let x = fit.states.add((pass * cache.rows + row) * block.width);
         let pass = fit.first_pass + pass;
         let context = cache.context(layer - 1, pass);
-        cache.block(layer - 1).run(x, n, context, 1, scratch);
+        cache
+            .block(layer - 1)
+            .run(x, n, context, &Crew::ALONE, scratch);
         block.store(x, row, n, None, cache.context(layer, pass), scratch);
     });
 }

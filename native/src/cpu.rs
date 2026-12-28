@@ -23,3 +23,12 @@ fn instructions() -> Option<&'static CStr> {
     use crate::vector::{supported, wide};
     supported().then(|| if wide() { c"AVX-512" } else { c"AVX2" })
 }
+
+/// Whether linear layers are faster with weights as `ops::Weight` packs them.
+#[unsafe(no_mangle)]
+pub extern "C" fn crake_packs_weights() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    return crate::sme::available();
+    #[cfg(target_arch = "x86_64")]
+    false
+}

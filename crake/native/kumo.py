@@ -3,7 +3,7 @@
 """
 
 import ctypes
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Self
@@ -20,8 +20,9 @@ from crake.models.kumo_network import KumoNetwork
 from crake.models.recipe import Power, Rank, Recipe, Robust, Steps
 from crake.native import (
     by_input,
-    fit_units,
     library,
+    packed,
+    packs_weights,
     pointer,
     pointers,
     units,
@@ -38,6 +39,17 @@ _FREQUENCIES = 32
 # What each thread does in one unit of a fit, some 5 to 20 ms.
 _FLOATS_PER_THREAD = 1 << 20
 _PAIRS_PER_THREAD = 1 << 23
+_READ_PER_THREAD = 1 << 21
+"""Pairs of context rows, through all heads."""
+_READING_ROWS = 128
+"""Rows that a thread reads the context for at once, unless there are too few."""
+
+_STORED_ROWS = 128
+"""Rows per job of `kumo_fit_store`, as in Rust."""
+_CELLS_WIDTH = 2048
+"""A fit holds the keys and values of so many channels of cells at a time: 16 columns of the
+small network, 8 of the larger ones. With all columns at once, they would take twice the
+memory of the tokens."""
 
 _size = ctypes.c_size_t
 _address = ctypes.c_void_p
@@ -66,6 +78,7 @@ class _Net(ctypes.Structure):
         ("width", _size),
         ("row_width", _size),
         ("outputs", _size),
+        ("packed", ctypes.c_bool),
     ]
 
 
@@ -98,8 +111,10 @@ class _Fit(ctypes.Structure):
         ("tokens", _address),
         ("cell_keys", _address),
         ("cell_values", _address),
+        ("some_columns", _size),
         ("read", _address),
         ("x_rows", _address),
+        ("asked", _address),
         ("keys", _addresses),
         ("values", _addresses),
     ]
@@ -261,12 +276,11 @@ class KumoLoops:
         for name in (
             "predict_rows",
             "fit_cells",
+            "fit_store",
             "fit_points",
-            "fit_columns",
             "fit_rows",
         ):
             getattr(loops, f"kumo_{name}").restype = None
-        loops.kumo_fit_points_jobs.restype = _size
         embedding, reading = network.row_embedding, network.icl_block
         cells = embedding.cell_embedding
         self._inducing = [BlockWeights(b.inducing_block) for b in embedding.col_blocks]
@@ -296,15 +310,15 @@ class KumoLoops:
             "readouts": (embedding.readout_token, (_READOUTS, width)),
             "gain": (embedding.norm.weight, (width,)),
             "head_gain": (reading.norm.weight, (row_width,)),
-            "head_up": (by_input(up.weight), (row_width, wide)),
+            "head_up": (packed(up.weight), (row_width, wide)),
             "head_up_bias": (up.bias, (wide,)),
-            "head_down": (by_input(down.weight), (wide, self.outputs)),
+            "head_down": (packed(down.weight), (wide, self.outputs)),
             "head_down_bias": (down.bias, (self.outputs,)),
         }
         if projects:
             joined = _READOUTS * width
             self._weights |= {
-                "project": (by_input(project.weight), (joined, row_width)),
+                "project": (packed(project.weight), (joined, row_width)),
                 "project_bias": (project.bias, (row_width,)),
             }
         elif row_width != _READOUTS * width:
@@ -324,6 +338,7 @@ class KumoLoops:
             width=width,
             row_width=row_width,
             outputs=self.outputs,
+            packed=packs_weights(),
             **{name: pointer(t, *shape) for name, (t, shape) in self._weights.items()},
         )
 
@@ -363,12 +378,9 @@ class KumoLoops:
         net = ctypes.byref(self._net)
         rows, columns = passes[0][0].shape
         context = self._empty(len(passes), rows, columns)
-        heads, channels = self._heads, self._width // self._heads
-        row_channels = self._row_width // self._row_heads
-        tokens = torch.empty(rows, _READOUTS + columns, self._width)
-        cell_keys = torch.empty(columns, heads, channels, rows)
-        cell_values = torch.empty(columns, heads, rows, channels)
-        read = torch.empty(columns, self._net.points, self._width)
+        heads, row_channels = self._heads, self._row_width // self._row_heads
+        some_columns = min(columns, _CELLS_WIDTH // self._width)
+        read = torch.empty(some_columns, self._net.points, self._width)
         x_rows = torch.empty(rows, self._row_width)
         # Context rows read all heads, of which queries may read only the first ones. Two
         # layers' are then enough: each reads the one before.
@@ -394,13 +406,17 @@ class KumoLoops:
             cell_labels = embed_labels(self._cell_label, y)
             row_labels = embed_labels(self._row_label, y)
             cache = context.struct(slice(i, i + 1))
+            # Freed before the row layers, during which the context grows to its full size.
+            tokens = torch.empty(rows, _READOUTS + columns, self._width)
+            cells = torch.empty(2, some_columns, rows, self._width)
             fit = _Fit(
                 x=pointer(x, rows, columns),
                 cell_labels=pointer(cell_labels, rows, self._width),
                 row_labels=pointer(row_labels, rows, self._row_width),
                 tokens=tokens.data_ptr(),
-                cell_keys=cell_keys.data_ptr(),
-                cell_values=cell_values.data_ptr(),
+                cell_keys=cells[0].data_ptr(),
+                cell_values=cells[1].data_ptr(),
+                some_columns=some_columns,
                 read=read.data_ptr(),
                 x_rows=x_rows.data_ptr(),
                 keys=pointers([k for k, _ in layers], *layers[0][0].shape),
@@ -408,28 +424,35 @@ class KumoLoops:
             )
             structs = (net, ctypes.byref(cache), ctypes.byref(fit))
             run = partial(_run, checkpoint, structs)
-            jobs = self._loops.kumo_fit_points_jobs(*structs[:2])
             for layer in range(self._net.layers + 1):
                 run(
                     self._loops.kumo_fit_cells,
-                    layer,
+                    (layer,),
                     units(rows, _FLOATS_PER_THREAD // tokens[0].numel()),
                 )
                 if layer == self._net.layers:
                     break
-                pairs = rows * min(128, self._net.points)
-                run(
-                    self._loops.kumo_fit_points,
-                    layer,
-                    units(jobs, _PAIRS_PER_THREAD // pairs),
-                )
-                self._loops.kumo_fit_columns(
-                    *structs, _size(layer), _size(torch.get_num_threads())
-                )
+                pairs = rows * self._net.points * heads
+                for column in range(0, columns, some_columns):
+                    some = min(some_columns, columns - column)
+                    run(
+                        self._loops.kumo_fit_store,
+                        (layer, column),
+                        units(rows, _stored_rows(some * self._width)),
+                    )
+                    run(
+                        self._loops.kumo_fit_points,
+                        (layer,),
+                        units(some, _PAIRS_PER_THREAD // pairs),
+                        column,
+                    )
+            del tokens, cells
+            # The large network's rows are twice as wide, and take twice as long.
+            parts = [*_reading_units(rows, rows * self._row_width // 512)]
+            asked = torch.empty(max(map(len, parts)), self._row_width)
+            fit.asked = asked.data_ptr()
             for layer in range(self._net.row_layers):
-                # The large network's rows are twice as wide, and take twice as long.
-                wide = rows * self._row_width // 512
-                run(self._loops.kumo_fit_rows, layer, fit_units(rows, wide))
+                run(self._loops.kumo_fit_rows, (layer,), parts)
                 if some_heads:
                     for kept, full in zip(stored[layer], layers[layer], strict=True):
                         kept.copy_(full[: self._stored_heads])
@@ -471,17 +494,36 @@ def _empty(layers: int, *shape: int) -> list[Tensor]:
     return [torch.empty(shape) for _ in range(layers)]
 
 
+def _reading_units(rows: int, context_rows: int) -> Iterator[range]:
+    """Splits a layer in which the context rows read each other. The threads share each
+    part's rows and heads, so it need not have some rows for every thread."""
+    first = 0
+    while first < rows:
+        size = torch.get_num_threads() * _READ_PER_THREAD // context_rows
+        whole = size // _READING_ROWS * _READING_ROWS
+        size = whole or max(_READING_ROWS // 4, size // 32 * 32)
+        yield range(first, min(rows, first + size))
+        first += size
+
+
 def _run(
     checkpoint: Checkpoint,
     structs: tuple[object, ...],
     step: Callable[..., None],
-    layer: int,
-    parts: Iterator[range],
+    at: tuple[int, ...],
+    parts: Iterable[range],
+    start: int = 0,
 ) -> None:
+    sizes = [_size(i) for i in at]
     for part in parts:
         checkpoint()
-        first, count = _size(part.start), _size(len(part))
-        step(*structs, _size(layer), first, count, _size(torch.get_num_threads()))
+        first, count = _size(start + part.start), _size(len(part))
+        step(*structs, *sizes, first, count, _size(torch.get_num_threads()))
+
+
+def _stored_rows(width: int) -> int:
+    """Rows per thread and unit of `kumo_fit_store`, a whole number of its jobs."""
+    return max(1, 4 * _FLOATS_PER_THREAD // (_STORED_ROWS * width)) * _STORED_ROWS
 
 
 def load(network: KumoNetwork) -> KumoLoops | None:

@@ -24,6 +24,8 @@ MODE = "CRAKE_NATIVE"
 """The environment variable that a model reads when it loads: 0 runs PyTorch, 1 fails where
 the compiled loops can't run, and without it they run where they can."""
 
+_PANEL = 64
+"""Columns of a packed weight's panels, as in Rust."""
 _BLOCK_ROWS = 32
 """Rows per job of a fit, as in the Rust sources."""
 _PAIRS_PER_THREAD = 1 << 21
@@ -86,6 +88,25 @@ def by_input(weight: Tensor) -> Tensor:
     """A linear layer's weight as [inputs, outputs], which the loops read. No copy is made
     after `crake.weights.store_by_column`."""
     return weight.detach().mT.contiguous()
+
+
+def packs_weights() -> bool:
+    """Whether `packed` weights are faster here. The answer stays the same."""
+    loops = library()
+    if loops is None:
+        return False
+    loops.crake_packs_weights.restype = ctypes.c_bool
+    return bool(loops.crake_packs_weights())
+
+
+def packed(weight: Tensor) -> Tensor:
+    """A linear layer's weight as `ops::Weight` packs it: [outputs / 64, inputs, 64] in the
+    shape [inputs, outputs], or `by_input` if that does not divide."""
+    outputs, inputs = weight.shape
+    if outputs % _PANEL or not packs_weights():
+        return by_input(weight)
+    panels = weight.detach().unflatten(0, (-1, _PANEL)).mT
+    return panels.contiguous().view(inputs, outputs)
 
 
 def units(count: int, per_thread: int) -> Iterator[range]:

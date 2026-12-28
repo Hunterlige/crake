@@ -19,8 +19,11 @@ use crate::kernels::softmax_row;
 use crate::kumo_recipe::Column;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::team::{Scratch, Shared, share, share_queries};
+use crate::team::{Crew, Scratch, Shared, share, share_queries, with_crew};
 use std::f32::consts::LOG2_E;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::AcqRel};
+use std::time::{Duration, Instant};
 
 /// Columns that a cell embeds.
 const GROUP: usize = 3;
@@ -28,10 +31,22 @@ const FREQUENCIES: usize = 32;
 const WAVES: usize = 2 * FREQUENCIES;
 const READOUTS: usize = 4;
 
-/// Tokens that go through the row embedding together. More no longer fit the L2 cache.
+/// Tokens that go through a block of the row embedding together. More no longer fit the L2
+/// cache.
 const TOKENS: usize = 512;
+/// Tokens from which a thread more makes up for waking it.
+const TOKENS_PER_THREAD: usize = 32;
+/// Tokens of a row from which more threads share the row embedding than the blocks after it.
+const WIDE: usize = 64;
+/// And from how many of all rows: one row of 100 columns was slower with 3 threads than with 2.
+const MANY_TOKENS: usize = 256;
 /// Rows per job of the blocks that read other rows.
 const FIT_ROWS: usize = 32;
+/// Jobs of a fit's attention between context rows that each thread should have, so that none
+/// waits long for the last ones.
+const JOBS_PER_THREAD: usize = 8;
+/// Rows per job that stores the cells of some columns.
+const STORED_ROWS: usize = 128;
 
 /// Weights are [inputs, outputs]. Pairs are for numbers and for categories.
 #[repr(C)]
@@ -62,6 +77,8 @@ pub struct Net {
     width: usize,
     row_width: usize,
     outputs: usize,
+    /// Whether `project`, `head_up` and `head_down` are as `ops::Weight` packs them.
+    packed: bool,
 }
 
 /// A context: what queries read, and the blocks with their queries scaled for its size. A
@@ -102,13 +119,17 @@ pub struct Fit {
     row_labels: *const f32,
     /// [rows, READOUTS + columns, width]
     tokens: *mut f32,
-    /// [columns, heads, channels, rows] and [columns, heads, rows, channels]
+    /// Of `some_columns` at a time: [some columns, heads, channels, rows] and [some columns,
+    /// heads, rows, channels].
     cell_keys: *mut f32,
     cell_values: *mut f32,
-    /// What the points read, [columns, points, width].
+    some_columns: usize,
+    /// What the points read, [some columns, points, width].
     read: *mut f32,
     /// [rows, row width]
     x_rows: *mut f32,
+    /// [rows of a call to `kumo_fit_rows`, row width]: the queries, and then what they read.
+    asked: *mut f32,
     /// Per layer, for all heads: context rows read more of them than queries do.
     keys: *const *mut f32,
     values: *const *mut f32,
@@ -119,16 +140,25 @@ impl Cache {
         READOUTS + self.columns
     }
 
-    /// Rows that go through the row embedding together.
-    fn embed_rows(&self) -> usize {
+    /// Rows whose tokens go through a block together.
+    fn rows_together(&self) -> usize {
         (TOKENS / self.tokens()).clamp(1, MAX_ROWS)
     }
 
-    fn rotation(&self, tokens: usize) -> Option<Rotation> {
+    /// Rows that go through the row embedding together. However many columns there are, enough
+    /// rows ask a column's points together to fill the matrix unit. Their tokens then no
+    /// longer fit a cache, but those of `rows_together` do, or of all rows in a few columns.
+    fn embed_rows(&self) -> usize {
+        self.rows_together().max(TOGETHER)
+    }
+
+    /// By which rows turn that are tokens `first..tokens`, again and again.
+    unsafe fn rotation(&self, block: &Block, first: usize, tokens: usize) -> Option<Rotation> {
+        let half = block.width / block.heads / 2;
         Some(Rotation {
-            cos: self.cos,
-            sin: self.sin,
-            tokens,
+            cos: self.cos.add(first * half),
+            sin: self.sin.add(first * half),
+            tokens: tokens - first,
         })
     }
 }
@@ -224,16 +254,29 @@ impl Net {
         }
     }
 
+    /// Floats that a job of `run_layer` takes, which has up to `TOKENS` tokens or one row's.
+    unsafe fn part_scratch(&self, cache: &Cache, n: usize) -> usize {
+        let tokens = cache.tokens();
+        let some = (n * tokens).min(TOKENS.max(tokens).max(n));
+        let rows = n.min(cache.rows_together());
+        let reading = (tokens * tokens).max(attend_own_scratch(rows, tokens, self.width));
+        let own = 5 * some * self.width + reading;
+        // One block after the other. Together with `own` it is little enough for a thread to
+        // keep, where new memory for every call would cost page faults.
+        let column = (*cache.column).scratch(some, self.points);
+        own + column.max((*cache.token).scratch(some, tokens))
+    }
+
     /// Floats that `run_layer` takes for `n` rows.
     unsafe fn layer_scratch(&self, cache: &Cache, n: usize) -> usize {
-        let (all, d) = (n * cache.tokens(), self.width);
-        let own = 5 * all * d + cache.tokens() * cache.tokens();
-        own + (*cache.column).scratch(all, self.points)
-            + (*cache.token).scratch(all, cache.tokens())
+        2 * n * cache.tokens() * self.width + self.part_scratch(cache, n)
     }
 
     /// Takes tokens [n, READOUTS + columns, width] through a column and a row block, in place.
     /// The last layer leaves only the readout tokens, [n, READOUTS, width].
+    ///
+    /// A crew shares the rows, or their tokens if there are fewer rows than threads. A few rows
+    /// of a narrow table would better have a thread each through all layers.
     unsafe fn run_layer(
         &self,
         cache: &Cache,
@@ -241,58 +284,179 @@ impl Net {
         layer: usize,
         x: *mut f32,
         n: usize,
+        crew: &Crew,
         mut scratch: Scratch,
     ) {
         let (d, columns, tokens) = (self.width, cache.columns, cache.tokens());
-        let block = &*cache.column.add(layer);
-        let sizes = block.sizes(self.points);
-        let (cells, q, read) = (
-            scratch.take(n * columns * d),
-            scratch.take(n * tokens * d),
-            scratch.take(n * tokens * d),
-        );
-        for r in 0..n {
-            let from = x.add((r * tokens + READOUTS) * d);
-            std::ptr::copy_nonoverlapping(from, cells.add(r * columns * d), columns * d);
-        }
-        block.queries(cells, n * columns, None, q, scratch);
-        let scale = 1.0 / (sizes.channels as f32).sqrt();
-        for column in 0..columns {
-            let from = (pass * columns + column) * self.points * d;
-            let context = Context {
-                keys: (*cache.column_keys.add(layer)).add(from),
-                values: (*cache.column_values.add(layer)).add(from),
-                sizes,
-            };
-            let (q, read) = (q.add(column * d), read.add(column * d));
-            let none = std::ptr::null();
-            attend(q, context, scale, none, read, columns * d, n, 1, scratch);
-        }
-        block.finish(cells, read, n * columns, scratch);
-        for r in 0..n {
-            let to = x.add((r * tokens + READOUTS) * d);
-            std::ptr::copy_nonoverlapping(cells.add(r * columns * d), to, columns * d);
-        }
+        let threads = crew.threads;
+        let shared = Shared::new((self, cache, x));
 
-        let block = &*cache.token.add(layer);
-        let all = n * tokens;
-        let sizes = block.sizes(all);
-        let context = Context {
-            keys: scratch.take(all * d),
-            values: scratch.take(all * d),
-            sizes,
-        };
-        block.store(x, 0, all, cache.rotation(tokens), context, scratch);
-        let mut asking = tokens;
-        if layer + 1 == self.layers {
-            asking = READOUTS;
+        let some = (TOKENS / n).clamp(1, columns.div_ceil(threads));
+        crew.share(columns.div_ceil(some), scratch, |j, scratch| {
+            let (net, cache, x) = shared.get();
+            let first = j * some;
+            let count = some.min(columns - first);
+            net.read_columns(cache, pass, layer, x, n, first, count, scratch);
+        });
+
+        let last = layer + 1 == self.layers;
+        if threads <= n {
+            // Every job has whole rows.
+            let some = cache.rows_together().min(n.div_ceil(threads));
+            crew.share(n.div_ceil(some), scratch, |j, mut scratch| {
+                let (net, cache, x) = shared.get();
+                let first = j * some;
+                let count = some.min(n - first);
+                let all = count * tokens;
+                let context = Context {
+                    keys: scratch.take(all * d),
+                    values: scratch.take(all * d),
+                    sizes: (*cache.token.add(layer)).sizes(all),
+                };
+                let x = x.add(first * tokens * d);
+                net.store_tokens(cache, layer, x, context, 0, all, scratch);
+                let asking = if last { READOUTS } else { tokens };
+                net.ask_tokens(cache, layer, x, context, count, 0, asking, scratch);
+            });
+        } else {
+            // Threads share the tokens of each row.
+            let all = n * tokens;
+            let context = Shared::new(Context {
+                keys: scratch.take(all * d),
+                values: scratch.take(all * d),
+                sizes: (*cache.token.add(layer)).sizes(all),
+            });
+            let parts = threads.div_ceil(n);
+            let share_tokens =
+                |count: usize, job: &(dyn Fn(usize, usize, usize, Scratch) + Sync)| {
+                    let some = count.div_ceil(parts);
+                    let parts = count.div_ceil(some);
+                    crew.share(n * parts, scratch, |j, scratch| {
+                        let first = j % parts * some;
+                        job(j / parts, first, some.min(count - first), scratch);
+                    });
+                };
+            share_tokens(tokens, &|r, first, count, scratch| {
+                let (net, cache, x) = shared.get();
+                let at = r * tokens + first;
+                net.store_tokens(
+                    cache,
+                    layer,
+                    x.add(at * d),
+                    context.get(),
+                    at,
+                    count,
+                    scratch,
+                );
+            });
+            share_tokens(
+                if last { READOUTS } else { tokens },
+                &|r, first, count, scratch| {
+                    let (net, cache, x) = shared.get();
+                    let mut context = context.get();
+                    context.keys = context.keys.add(r * tokens);
+                    context.values = context.values.add(r * tokens * context.sizes.channels);
+                    let x = x.add(r * tokens * d);
+                    net.ask_tokens(cache, layer, x, context, 1, first, count, scratch);
+                },
+            );
+        }
+        if last {
             for r in 1..n {
                 std::ptr::copy(x.add(r * tokens * d), x.add(r * READOUTS * d), READOUTS * d);
             }
         }
-        block.queries(x, n * asking, cache.rotation(asking), q, scratch);
-        read_own_row(q, context, read, n, asking, tokens, scratch);
-        block.finish(x, read, n * asking, scratch);
+    }
+
+    /// Takes the cells of `count` columns, from `first` on, through the column block.
+    unsafe fn read_columns(
+        &self,
+        cache: &Cache,
+        pass: usize,
+        layer: usize,
+        x: *mut f32,
+        n: usize,
+        first: usize,
+        count: usize,
+        mut scratch: Scratch,
+    ) {
+        let (d, tokens) = (self.width, cache.tokens());
+        let block = &*cache.column.add(layer);
+        let sizes = block.sizes(self.points);
+        let size = n * count * d;
+        let (cells, q, read) = (scratch.take(size), scratch.take(size), scratch.take(size));
+        for r in 0..n {
+            let from = x.add((r * tokens + READOUTS + first) * d);
+            std::ptr::copy_nonoverlapping(from, cells.add(r * count * d), count * d);
+        }
+        block.queries(cells, n * count, None, q, scratch);
+        let scale = 1.0 / (sizes.channels as f32).sqrt();
+        let from = (pass * cache.columns + first) * self.points * d;
+        let context = Context {
+            keys: (*cache.column_keys.add(layer)).add(from),
+            values: (*cache.column_values.add(layer)).add(from),
+            sizes,
+        };
+        attend_columns(q, context, scale, read, count, n, scratch);
+        block.finish(cells, read, n * count, scratch);
+        for r in 0..n {
+            let to = x.add((r * tokens + READOUTS + first) * d);
+            std::ptr::copy_nonoverlapping(cells.add(r * count * d), to, count * d);
+        }
+    }
+
+    /// Stores `count` tokens x for their rows to read, the first being token `first`.
+    unsafe fn store_tokens(
+        &self,
+        cache: &Cache,
+        layer: usize,
+        x: *const f32,
+        context: Context,
+        first: usize,
+        count: usize,
+        scratch: Scratch,
+    ) {
+        let (block, tokens) = (&*cache.token.add(layer), cache.tokens());
+        let turn = cache.rotation(block, first % tokens, tokens);
+        block.store(x, first, count, turn, context, scratch);
+    }
+
+    /// Takes `count` tokens of each of `n` rows, from `first` on, through the row block. x and
+    /// `context` hold all of the rows' tokens.
+    unsafe fn ask_tokens(
+        &self,
+        cache: &Cache,
+        layer: usize,
+        x: *mut f32,
+        context: Context,
+        n: usize,
+        first: usize,
+        count: usize,
+        mut scratch: Scratch,
+    ) {
+        let (block, d, tokens) = (&*cache.token.add(layer), self.width, cache.tokens());
+        let size = n * count * d;
+        let (mut own, q, read) = (scratch.take(size), scratch.take(size), scratch.take(size));
+        let at = |r: usize| x.add((r * tokens + first) * d);
+        let apart = n > 1 && count < tokens;
+        if !apart {
+            own = at(0);
+        }
+        for r in 0..if apart { n } else { 0 } {
+            std::ptr::copy_nonoverlapping(at(r), own.add(r * count * d), count * d);
+        }
+        let turn = cache.rotation(block, first, first + count);
+        block.queries(own, n * count, turn, q, scratch);
+        if attends_own(context.sizes.channels, tokens) {
+            let longest = block.query_length();
+            attend_own(q, longest, context, read, n, count, tokens, scratch);
+        } else {
+            read_own_row(q, context, read, n, count, tokens, scratch);
+        }
+        block.finish(own, read, n * count, scratch);
+        for r in 0..if apart { n } else { 0 } {
+            std::ptr::copy_nonoverlapping(own.add(r * count * d), at(r), count * d);
+        }
     }
 
     /// The input [n, row width] of the blocks that read rows, from the last readout tokens.
@@ -314,11 +478,18 @@ impl Net {
             self.width,
         );
         if !self.project.is_null() {
-            for r in 0..n {
-                let to = out.add(r * self.row_width);
-                std::ptr::copy_nonoverlapping(self.project_bias, to, self.row_width);
-            }
-            linear(normed, self.project, 1.0, out, n, joined, self.row_width);
+            let weight = Weight::new(self.project, self.packed, joined, self.row_width);
+            let bias = self.project_bias;
+            affine(
+                normed,
+                weight,
+                bias,
+                out,
+                n,
+                joined,
+                self.row_width,
+                scratch,
+            );
         }
     }
 
@@ -326,14 +497,13 @@ impl Net {
         let d = self.row_width;
         let (h, up) = (scratch.take(n * d), scratch.take(2 * n * d));
         rms_norm(x, self.head_gain, f32::EPSILON, 1.0, h, n, d);
-        for r in 0..n {
-            std::ptr::copy_nonoverlapping(self.head_up_bias, up.add(2 * r * d), 2 * d);
-            let to = out.add(r * self.outputs);
-            std::ptr::copy_nonoverlapping(self.head_down_bias, to, self.outputs);
-        }
-        linear(h, self.head_up, 1.0, up, n, d, 2 * d);
+        let weight = Weight::new(self.head_up, self.packed, d, 2 * d);
+        let bias = self.head_up_bias;
+        affine(h, weight, bias, up, n, d, 2 * d, scratch);
         gelu(up, 2 * n * d);
-        linear(up, self.head_down, 1.0, out, n, 2 * d, self.outputs);
+        let weight = Weight::new(self.head_down, self.packed, 2 * d, self.outputs);
+        let bias = self.head_down_bias;
+        affine(up, weight, bias, out, n, 2 * d, self.outputs, scratch);
     }
 }
 
@@ -394,6 +564,32 @@ unsafe fn read_own_row(
     }
 }
 
+/// Threads for `n` query rows that go through the network together, of the `threads` they may
+/// have. Few rows mostly wait for memory and for the matrix units, of which 10 performance
+/// cores of an M4 Max share two: a third thread then cost more than it saved. It takes several
+/// rows that read many others to keep 6 busy, and more were slower again.
+fn crew_size(threads: usize, n: usize, context: usize) -> usize {
+    const PAIRS: usize = 1 << 14;
+    let most = if threads >= 5 && n > 1 && n * context >= PAIRS {
+        6
+    } else {
+        2
+    };
+    threads.min(most)
+}
+
+/// After a pause this long, macOS may start other threads on the efficiency cores, and a crew
+/// that waits for one of them is slower than one thread.
+const PAUSE: Duration = Duration::from_millis(5);
+
+/// When a predict last ended.
+static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Whether predicts follow each other without a pause.
+fn is_busy() -> bool {
+    ENDED.lock().unwrap().is_some_and(|t| t.elapsed() < PAUSE)
+}
+
 /// Answers query rows x [rows, features], numbers and category codes with NaN where there is
 /// none: out [cache.passes, rows, outputs]. Passes that follow each other share an
 /// estimator's `recipe` [estimators, cache.columns].
@@ -409,17 +605,21 @@ pub unsafe extern "C" fn kumo_predict_rows(
     out: *mut f32,
     threads: usize,
 ) {
+    let busy = is_busy();
     let shared = Shared::new((net, cache, recipe, x, out));
     let some = cache.embed_rows();
-    let scratch = |n: usize| {
+    // What a thread needs besides the rows' first and last state.
+    let needs = |n: usize| {
         let (few, tokens) = (some.min(n), some.min(n) * cache.tokens() * net.width);
         let embedding = net
             .embed_scratch(few, cache.columns)
             .max(net.layer_scratch(cache, few))
-            .max(few * READOUTS * net.width);
+            .max(few * READOUTS * net.width + affine_scratch(READOUTS * net.width));
         let reading = (*cache.row).scratch(n, cache.rows) + 3 * n * net.row_width;
-        n * (cache.columns + net.row_width) + (tokens + embedding).max(reading)
+        (tokens + embedding).max(reading)
     };
+    let scratch = |n: usize| n * (cache.columns + net.row_width) + needs(n);
+    let helper = Shared::new(needs);
     share_queries(
         threads,
         cache.passes,
@@ -438,38 +638,73 @@ pub unsafe extern "C" fn kumo_predict_rows(
                 }
             }
             let h = scratch.take(n * net.row_width);
-            for first in (0..n).step_by(some) {
-                let mut scratch = scratch;
+            let threads = if busy {
+                crew_size(some_rows.threads, n, cache.rows)
+            } else {
+                1
+            };
+            // Rows each have a thread before the tokens of a row do.
+            let mut wide = 0;
+            let all = some.min(n) * cache.tokens();
+            if cache.tokens() >= WIDE && all >= MANY_TOKENS {
+                wide = some_rows.threads.min(all / TOKENS_PER_THREAD);
+            }
+            let shares_tokens = wide > threads;
+            let apart = threads > 1 && n > 1 && !shares_tokens;
+            let some = if apart {
+                some.min(n.div_ceil(threads))
+            } else {
+                some
+            };
+            let shared = Shared::new((net, cache, prepared.cast_const(), h));
+            let embed = |j: usize, crew: &Crew, mut scratch: Scratch| {
+                let (net, cache, prepared, h) = shared.get();
+                let first = j * some;
                 let few = some.min(n - first);
                 let tokens = scratch.take(few * cache.tokens() * net.width);
                 let x = prepared.add(first * columns);
                 net.embed(cache, pass, x, tokens, few, scratch);
                 for layer in 0..net.layers {
-                    net.run_layer(cache, pass, layer, tokens, few, scratch);
+                    net.run_layer(cache, pass, layer, tokens, few, crew, scratch);
                 }
                 net.join_readouts(tokens, h.add(first * net.row_width), few, scratch);
+            };
+            let jobs = n.div_ceil(some);
+            if shares_tokens {
+                with_crew(wide, helper.get()(n), |crew| {
+                    (0..jobs).for_each(|j| embed(j, crew, scratch));
+                });
             }
-            for layer in 0..net.row_layers {
-                let block = &*cache.row.add(layer);
-                let mut sizes = block.sizes(cache.rows);
-                sizes.stored_heads = cache.stored_heads;
-                let from = pass * cache.rows * sizes.stored_heads * sizes.channels;
-                let context = Context {
-                    keys: (*cache.keys.add(layer)).add(from),
-                    values: (*cache.values.add(layer)).add(from),
-                    sizes,
-                };
-                block.run(h, n, context, some_rows.threads, scratch);
-            }
+            with_crew(threads, helper.get()(n), |crew| {
+                if shares_tokens {
+                    // Done above.
+                } else if apart {
+                    crew.share(jobs, scratch, |j, scratch| embed(j, &Crew::ALONE, scratch));
+                } else {
+                    (0..jobs).for_each(|j| embed(j, crew, scratch));
+                }
+                for layer in 0..net.row_layers {
+                    let block = &*cache.row.add(layer);
+                    let mut sizes = block.sizes(cache.rows);
+                    sizes.stored_heads = cache.stored_heads;
+                    let from = pass * cache.rows * sizes.stored_heads * sizes.channels;
+                    let context = Context {
+                        keys: (*cache.keys.add(layer)).add(from),
+                        values: (*cache.values.add(layer)).add(from),
+                        sizes,
+                    };
+                    block.run(h, n, context, crew, scratch);
+                }
+            });
             let to = out.add((pass * rows + some_rows.first) * net.outputs);
             net.head(h, to, n, scratch);
         },
     );
+    *ENDED.lock().unwrap() = Some(Instant::now());
 }
 
-/// Brings the context rows `first..first + rows` to column layer `layer`, and stores the keys
-/// and values of their cells for its inducing points. After the last layer it stores the
-/// rows' input of the blocks that read rows. The cache has one pass.
+/// Brings the context rows `first..first + rows` to column layer `layer`. After the last layer
+/// it stores the rows' input of the blocks that read rows. The cache has one pass.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kumo_fit_cells(
     net: &Net,
@@ -482,20 +717,18 @@ pub unsafe extern "C" fn kumo_fit_cells(
 ) {
     let some = cache.embed_rows().min(FIT_ROWS);
     let shared = Shared::new((net, cache, fit));
-    let storing = (*cache.inducing).scratch(some, 0) + some * net.width;
     let scratch = net
         .embed_scratch(some, cache.columns)
         .max(net.layer_scratch(cache, some))
-        .max(some * READOUTS * net.width)
-        .max(storing);
-    share(threads, rows.div_ceil(some), scratch, |j, mut scratch| {
+        .max(some * READOUTS * net.width + affine_scratch(READOUTS * net.width));
+    share(threads, rows.div_ceil(some), scratch, |j, scratch| {
         let (net, cache, fit) = shared.get();
         let (d, columns, tokens) = (net.width, cache.columns, cache.tokens());
         let n = some.min(rows - j * some);
         let first = first + j * some;
         let x = fit.tokens.add(first * tokens * d);
         if let Some(before) = layer.checked_sub(1) {
-            net.run_layer(cache, 0, before, x, n, scratch);
+            net.run_layer(cache, 0, before, x, n, &Crew::ALONE, scratch);
         } else {
             net.embed(cache, 0, fit.x.add(first * columns), x, n, scratch);
             for r in 0..n {
@@ -513,18 +746,42 @@ pub unsafe extern "C" fn kumo_fit_cells(
                 fit.row_labels.add(first * net.row_width),
                 n * net.row_width,
             );
-            return;
         }
-        let block = &*cache.inducing.add(layer);
+    });
+}
+
+/// Stores the keys and values of the context rows `first..first + rows` for the inducing points
+/// of layer `layer`: their cells of the columns from `column` on, `fit.some_columns` or as many
+/// as are left. It replaces those of the columns before, whose points must have read them.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn kumo_fit_store(
+    net: &Net,
+    cache: &Cache,
+    fit: &Fit,
+    layer: usize,
+    column: usize,
+    first: usize,
+    rows: usize,
+    threads: usize,
+) {
+    let block = &*cache.inducing.add(layer);
+    let shared = Shared::new((net, cache, fit, block));
+    let some = STORED_ROWS.min(rows);
+    let scratch = block.scratch(some, 0) + some * net.width;
+    share(threads, rows.div_ceil(some), scratch, |j, mut scratch| {
+        let (net, cache, fit, block) = shared.get();
+        let (d, tokens) = (net.width, cache.tokens());
+        let n = some.min(rows - j * some);
+        let first = first + j * some;
         let cells = scratch.take(n * d);
-        for column in 0..columns {
+        for i in 0..fit.some_columns.min(cache.columns - column) {
+            let x = fit.tokens.add((first * tokens + READOUTS + column + i) * d);
             for r in 0..n {
-                let from = x.add((r * tokens + READOUTS + column) * d);
-                std::ptr::copy_nonoverlapping(from, cells.add(r * d), d);
+                std::ptr::copy_nonoverlapping(x.add(r * tokens * d), cells.add(r * d), d);
             }
             let to = Context {
-                keys: fit.cell_keys.add(column * cache.rows * d),
-                values: fit.cell_values.add(column * cache.rows * d),
+                keys: fit.cell_keys.add(i * cache.rows * d),
+                values: fit.cell_values.add(i * cache.rows * d),
                 sizes: block.sizes(cache.rows),
             };
             block.store(cells, first, n, None, to, scratch);
@@ -532,14 +789,9 @@ pub unsafe extern "C" fn kumo_fit_cells(
     });
 }
 
-/// How many jobs `kumo_fit_points` has.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kumo_fit_points_jobs(net: &Net, cache: &Cache) -> usize {
-    cache.columns * (*cache.inducing).heads * net.points.div_ceil(MAX_ROWS)
-}
-
-/// The inducing points of layer `layer` read their columns' cells, which all rows must have
-/// stored. Each of the jobs `first..first + jobs` is a column, a head and some points.
+/// Takes the inducing points of layer `layer` for the columns `first..first + columns` through
+/// their block, once all rows have stored the columns' cells, and stores the keys and values
+/// that the cells read.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kumo_fit_points(
     net: &Net,
@@ -547,69 +799,63 @@ pub unsafe extern "C" fn kumo_fit_points(
     fit: &Fit,
     layer: usize,
     first: usize,
-    jobs: usize,
+    columns: usize,
     threads: usize,
 ) {
-    let block = &*cache.inducing.add(layer);
-    let (d, points, heads) = (net.width, net.points, block.heads);
+    let (inducing, reading) = (&*cache.inducing.add(layer), &*cache.column.add(layer));
+    let (d, points, heads) = (net.width, net.points, inducing.heads);
     // Every column's points ask the same.
     let mut asked = vec![0.0; points * d];
     let q = Shared::new(asked.as_mut_ptr());
-    let asking = Shared::new((block, *net.points_at.add(layer), q.get()));
-    share(1, 1, block.scratch(points, 0), |_, scratch| {
-        let (block, at, q) = asking.get();
-        block.queries(at, points, None, q, scratch);
+    let asking = Shared::new((inducing, *net.points_at.add(layer), q.get()));
+    share(1, 1, inducing.scratch(points, 0), |_, scratch| {
+        let (inducing, at, q) = asking.get();
+        inducing.queries(at, points, None, q, scratch);
     });
     let sizes = Sizes {
         heads: 1,
         stored_heads: 1,
-        ..block.sizes(cache.rows)
+        ..inducing.sizes(cache.rows)
     };
     let scale = 1.0 / (sizes.channels as f32).sqrt();
+    // A job is a column, a head and some points. The last one of a column completes it, so
+    // that no thread waits for the other columns.
     let parts = points.div_ceil(MAX_ROWS);
-    let shared = Shared::new(fit);
-    let scratch = attend_scratch(MAX_ROWS.min(points), sizes);
-    share(threads, jobs, scratch, |j, scratch| {
-        let (fit, j) = (shared.get(), first + j);
+    let left: Vec<_> = (0..columns)
+        .map(|_| AtomicUsize::new(parts * heads))
+        .collect();
+    let shared = Shared::new((*net.points_at.add(layer), inducing, reading, cache, fit));
+    let completing = points * d
+        + inducing
+            .scratch(points, 0)
+            .max(reading.scratch(points, points));
+    let scratch = attend_scratch(MAX_ROWS.min(points), sizes).max(completing);
+    let jobs = columns * heads * parts;
+    share(threads, jobs, scratch, |j, mut scratch| {
+        let (points_at, inducing, reading, cache, fit) = shared.get();
         let (part, j) = (j % parts, j / parts);
-        let (head, column) = (j % heads, j / heads);
-        let stored = (column * d + head * sizes.channels) * sizes.rows;
+        let (head, some) = (j % heads, j / heads);
+        let column = first + some;
+        let stored = (column % fit.some_columns * d + head * sizes.channels) * sizes.rows;
         let context = Context {
             keys: fit.cell_keys.add(stored),
             values: fit.cell_values.add(stored),
             sizes,
         };
-        let at = part * MAX_ROWS * d + head * sizes.channels;
-        let out = fit.read.add(column * points * d + at);
-        let n = MAX_ROWS.min(points - part * MAX_ROWS);
-        let none = std::ptr::null();
-        attend(q.get().add(at), context, scale, none, out, d, n, 1, scratch);
-    });
-}
-
-/// Completes the inducing points of layer `layer`, once all of them have read their columns,
-/// and stores the keys and values that the cells read.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn kumo_fit_columns(
-    net: &Net,
-    cache: &Cache,
-    fit: &Fit,
-    layer: usize,
-    threads: usize,
-) {
-    let (inducing, reading) = (&*cache.inducing.add(layer), &*cache.column.add(layer));
-    let (d, points) = (net.width, net.points);
-    let shared = Shared::new((*net.points_at.add(layer), inducing, reading, cache, fit));
-    let scratch = points * d
-        + inducing
-            .scratch(points, 0)
-            .max(reading.scratch(points, points));
-    share(threads, cache.columns, scratch, |column, mut scratch| {
-        let (points_at, inducing, reading, cache, fit) = shared.get();
         let from = column * points * d;
+        let read = fit.read.add(column % fit.some_columns * points * d);
+        let at = part * MAX_ROWS * d + head * sizes.channels;
+        let n = MAX_ROWS.min(points - part * MAX_ROWS);
+        let (out, none) = (read.add(at), std::ptr::null());
+        attend(q.get().add(at), context, scale, none, out, d, n, 1, scratch);
+
+        // Whoever comes last sees what the others wrote.
+        if left[some].fetch_sub(1, AcqRel) > 1 {
+            return;
+        }
         let x = scratch.take(points * d);
         std::ptr::copy_nonoverlapping(points_at, x, points * d);
-        inducing.finish(x, fit.read.add(from), points, scratch);
+        inducing.finish(x, read, points, scratch);
         let to = Context {
             keys: (*cache.column_keys.add(layer)).add(from),
             values: (*cache.column_values.add(layer)).add(from),
@@ -621,6 +867,10 @@ pub unsafe extern "C" fn kumo_fit_columns(
 
 /// Brings the context rows `first..first + rows` to layer `layer` of those that read rows, and
 /// stores their keys and values. All rows must have reached the layer before.
+///
+/// A thread reads for a block of rows and one head at a time. Such jobs are small enough to
+/// keep all threads busy to the end of a part of a layer, and threads that read the same head
+/// find its keys in the cache that they share.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn kumo_fit_rows(
     net: &Net,
@@ -631,21 +881,76 @@ pub unsafe extern "C" fn kumo_fit_rows(
     rows: usize,
     threads: usize,
 ) {
-    let shared = Shared::new((net, cache, fit));
-    let scratch = (*cache.row).scratch(FIT_ROWS, cache.rows) + 2 * FIT_ROWS * net.row_width;
-    share(threads, rows.div_ceil(FIT_ROWS), scratch, |j, scratch| {
-        let (net, cache, fit) = shared.get();
-        let n = FIT_ROWS.min(rows - j * FIT_ROWS);
-        let first = first + j * FIT_ROWS;
-        let x = fit.x_rows.add(first * net.row_width);
-        let context = |layer: usize| Context {
-            keys: *fit.keys.add(layer),
-            values: *fit.values.add(layer),
-            sizes: (*cache.row.add(layer)).sizes(cache.rows),
+    let d = net.row_width;
+    let context = |layer: usize| Context {
+        keys: *fit.keys.add(layer),
+        values: *fit.values.add(layer),
+        sizes: (*cache.row.add(layer)).sizes(cache.rows),
+    };
+    let block = &*cache.row.add(layer);
+    let x = fit.x_rows.add(first * d);
+    // Rows per job that reads no others: more of them share each copy that BLAS makes of the
+    // weights.
+    let part = (rows / (2 * threads.max(1))).next_multiple_of(TOGETHER);
+    let part = part.clamp(FIT_ROWS, MAX_ROWS);
+    let small = block.scratch(part.min(rows), 0);
+    let jobs = rows.div_ceil(part);
+    let size = |j: usize| part.min(rows - j * part);
+    let Some(before) = layer.checked_sub(1) else {
+        let shared = Shared::new((block, x, context(layer)));
+        share(threads, jobs, small, |j, scratch| {
+            let (block, x, to) = shared.get();
+            let (at, n) = (j * part, size(j));
+            block.store(x.add(at * d), first + at, n, None, to, scratch);
+        });
+        return;
+    };
+
+    let reading = &*cache.row.add(before);
+    let q = fit.asked;
+    let shared = Shared::new((reading, block, x, q));
+    share(threads, jobs, small, |j, scratch| {
+        let (reading, _, x, q) = shared.get();
+        let at = j * part * d;
+        reading.queries(x.add(at), size(j), None, q.add(at), scratch);
+    });
+
+    let from = context(before);
+    let (heads, channels) = (from.sizes.heads, from.sizes.channels);
+    let sizes = Sizes {
+        heads: 1,
+        stored_heads: 1,
+        ..from.sizes
+    };
+    // A job for every thread at least, and better some.
+    let mut some = MAX_ROWS;
+    while some > FIT_ROWS && rows.div_ceil(some) * heads < JOBS_PER_THREAD * threads {
+        some /= 2;
+    }
+    let blocks = rows.div_ceil(some);
+    let from = Shared::new(from);
+    let scale = 1.0 / (channels as f32).sqrt();
+    let scratch = attend_scratch(some.min(rows), sizes);
+    share(threads, blocks * heads, scratch, |j, scratch| {
+        let ((.., q), from) = (shared.get(), from.get());
+        let (head, first) = (j / blocks, j % blocks * some);
+        let stored = head * from.sizes.stored_heads / heads * channels * sizes.rows;
+        let context = Context {
+            keys: from.keys.add(stored),
+            values: from.values.add(stored),
+            sizes,
         };
-        if let Some(before) = layer.checked_sub(1) {
-            (*cache.row.add(before)).run(x, n, context(before), 1, scratch);
-        }
-        (*cache.row.add(layer)).store(x, first, n, None, context(layer), scratch);
+        let (at, n) = (first * d + head * channels, some.min(rows - first));
+        let (q, none) = (q.add(at), std::ptr::null());
+        attend(q, context, scale, none, q, d, n, 1, scratch);
+    });
+
+    let to = Shared::new(context(layer));
+    share(threads, jobs, small, |j, scratch| {
+        let (reading, block, x, read) = shared.get();
+        let (at, n) = (j * part, size(j));
+        let x = x.add(at * d);
+        reading.finish(x, read.add(at * d), n, scratch);
+        block.store(x, first + at, n, None, to.get(), scratch);
     });
 }

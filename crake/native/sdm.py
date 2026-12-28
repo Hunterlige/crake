@@ -12,7 +12,7 @@ from torch.nn import Module
 
 from crake.models import blocks as pytorch
 from crake.models.blocks import GatedLogScale, LogScale, QASSMax
-from crake.native import by_input, pointer
+from crake.native import packed, packs_weights, pointer
 
 _GATE = 64
 """Hidden channels of the gate on the queries, as in Rust."""
@@ -50,6 +50,7 @@ class Block(ctypes.Structure):
         ("heads", ctypes.c_size_t),
         ("stored_heads", ctypes.c_size_t),
         ("rms", ctypes.c_bool),
+        ("packed", ctypes.c_bool),
     ]
 
 
@@ -72,9 +73,9 @@ class BlockWeights:
             "q_bias": (_bias(norm), (width,)),
             "kv_gain": (_weight(read_norm), (width,)),
             "kv_bias": (_bias(read_norm), (width,)),
-            "q_proj": (by_input(weight[:width]), (width, width)),
+            "q_proj": (packed(weight[:width]), (width, width)),
             "q_proj_bias": (bias[:width], (width,)),
-            "kv_proj": (by_input(weight[width:]), (width, 2 * width)),
+            "kv_proj": (packed(weight[width:]), (width, 2 * width)),
             "kv_proj_bias": (bias[width:], (2 * width,)),
             **_linear("out_proj", attention.out_lin, width, width),
             "ff_gain": (_weight(ff[0]), (width,)),
@@ -97,6 +98,7 @@ class BlockWeights:
             heads=heads,
             stored_heads=heads,
             rms=isinstance(norm, torch.nn.RMSNorm),
+            packed=packs_weights(),
         )
 
     def scaled(self, rows: int) -> tuple[Block, Tensor | None]:
@@ -132,7 +134,7 @@ def _linear(
 ) -> dict[str, tuple[Tensor | None, tuple[int, ...]]]:
     assert isinstance(layer, torch.nn.Linear)
     return {
-        name: (by_input(layer.weight), (inputs, outputs)),
+        name: (packed(layer.weight), (inputs, outputs)),
         f"{name}_bias": (layer.bias, (outputs,)),
     }
 
