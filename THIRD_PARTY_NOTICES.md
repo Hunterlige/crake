@@ -2,7 +2,7 @@
 
 Crake is under the Apache License 2.0, in [LICENSE](LICENSE). Some of its files contain code adapted from the projects below. All of it was rewritten for Crake: no file is an unchanged copy.
 
-On Apple silicon the package also has `libcrake_native.dylib`, which is compiled from `native/src/`.
+On Apple silicon and x86-64 Linux the package also has a library, `libcrake_native`, which is compiled from `native/src/`.
 
 Dependencies and model weights are not part of Crake. They are downloaded separately, under their own licenses.
 
@@ -15,7 +15,7 @@ Dependencies and model weights are not part of Crake. They are downloaded separa
 | [structured-data-models](https://github.com/NVIDIA/structured-data-models) | `crake/models/blocks.py`, `crake/models/recipe.py`, `crake/models/kumo.py`, `crake/models/kumo_network.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/sdm.rs`, `native/src/kumo.rs`, `native/src/kumo_recipe.rs`, `native/src/tabicl.rs` | Apache 2.0 |
 | [TabICL](https://github.com/soda-inria/tabicl), through structured-data-models | `crake/models/blocks.py`, `crake/models/tabicl.py`, `crake/models/tabicl_network.py`, `native/src/tabicl.rs` | BSD 3-Clause, below |
 | [PyTorch](https://github.com/pytorch/pytorch) | `crake/models/tabdpt.py` | BSD 3-Clause, below |
-| [Cephes](https://www.netlib.org/cephes/) | `native/src/kernels.rs`, `native/src/kumo_recipe.rs` | Free use, below |
+| [Cephes](https://www.netlib.org/cephes/) | `native/src/kernels.rs`, `native/src/x86/kernels.rs`, `native/src/kumo_recipe.rs` | Free use, below |
 
 ## TabDPT
 
@@ -366,6 +366,6 @@ POSSIBILITY OF SUCH DAMAGE.
 
 Copyright 1984, 1987, 1989 by Stephen L. Moshier
 
-The coefficients of `exp4` are those of Cephes' `expf`, and `normal_quantile` is its `ndtri`. The library's [readme](https://www.netlib.org/cephes/readme) says:
+The coefficients of `exp4`, and of `exp` on x86, are those of Cephes' `expf`. Those of `sincos` on x86 are from its `sinf` and `cosf`, and `normal_quantile` is its `ndtri`. The library's [readme](https://www.netlib.org/cephes/readme) says:
 
 > What you see here may be used freely but it comes with no support or guarantee.
