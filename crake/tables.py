@@ -14,6 +14,8 @@ from crake.api import ColumnType, ContextSpec, InvalidRequestError
 # pyarrow generates its compute functions at import, so type checkers can't see them.
 pc: Any = pyarrow.compute
 
+_FLOAT64 = pa.float64()
+
 
 def plain(column: pa.ChunkedArray) -> pa.ChunkedArray:
     """The column without a dictionary, with NaN as null, and with text of a type that
@@ -38,6 +40,8 @@ def _decoded(column: pa.ChunkedArray) -> pa.ChunkedArray:
 
 def floats(name: str, column: pa.ChunkedArray) -> npt.NDArray[np.float64]:
     """The column as numbers, with NaN where it is null."""
+    if column.type == _FLOAT64:  # Nearly always, and the rest takes twice as long.
+        return column.to_numpy()
     column = _decoded(column)
     if pa.types.is_boolean(column.type):
         column = column.cast(pa.int8())
