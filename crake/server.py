@@ -1642,6 +1642,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="a model to serve, or several: %(choices)s",
         metavar="model",
     )
+    parser.add_argument(
+        "--task",
+        type=Task,
+        choices=[Task.CLASSIFICATION, Task.REGRESSION],
+        metavar="{classification,regression}",
+        help="load Kumo-Tabular for this task alone, which saves the memory of its other "
+        "network (default: both)",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument(
@@ -1706,15 +1714,15 @@ def _check_port(host: str, port: int) -> None:
                     ) from None
 
 
-def _load(name: str) -> Backend[Any]:
+def _load(name: str, task: Task | None) -> Backend[Any]:
     print(f"Loading {name}; the first time downloads its weights", file=sys.stderr)
-    return models.load(name)
+    return models.load(name, task)
 
 
 async def _serve(args: argparse.Namespace) -> None:
     # Listening starts after the models are loaded, so answering at all means ready.
     engine = LocalEngine(
-        [_load(name) for name in dict.fromkeys(args.model)],
+        [_load(name, args.task) for name in dict.fromkeys(args.model)],
         max_bytes=args.max_context_bytes,
     )
     try:

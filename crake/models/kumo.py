@@ -22,6 +22,7 @@ from crake.api import (
     ClassificationResult,
     ColumnType,
     ContextSpec,
+    CrakeError,
     InvalidRequestError,
     ModelInfo,
     RegressionResult,
@@ -293,10 +294,13 @@ def _codes(classes: int, generator: torch.Generator) -> Tensor:
     return books[score.argmax()].clone()
 
 
-def load(model_id: str) -> KumoBackend:
+def load(model_id: str, task: Task | None = None) -> KumoBackend:
+    if task is not None and task not in _INFO.tasks:
+        raise CrakeError(f"{model_id} does not do {task}")
+    tasks = _INFO.tasks if task is None else frozenset({task})
     size = model_id.removeprefix("kumo-tabular-")
     networks: dict[Task, _Network] = {}
-    for task in (Task.CLASSIFICATION, Task.REGRESSION):
-        network = kumo_network.load(size, task)
-        networks[task] = kumo.load(network) or PyTorch(network)
-    return KumoBackend(replace(_INFO, id=model_id), networks)
+    for each in sorted(tasks):
+        network = kumo_network.load(size, each)
+        networks[each] = kumo.load(network) or PyTorch(network)
+    return KumoBackend(replace(_INFO, id=model_id, tasks=tasks), networks)

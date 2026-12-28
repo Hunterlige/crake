@@ -5,6 +5,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from crake import models
+from crake.api import CrakeError, Task
 from crake.weights import store_by_column
 
 
@@ -34,3 +35,23 @@ def test_loaded_models_store_weights_by_column(name):
     network = backend._model if name == "tabdpt-1.3" else backend._net
     assert linears(network)
     assert all(m.weight.mT.is_contiguous() for m in linears(network))
+
+
+@pytest.mark.weights
+@pytest.mark.parametrize("task", [Task.CLASSIFICATION, Task.REGRESSION])
+def test_kumo_loads_the_network_of_one_task(task):
+    backend: Any = models.load("kumo-tabular-small", task)
+    assert backend.info.tasks == {task}
+    assert backend._networks.keys() == {task}
+
+
+@pytest.mark.parametrize(
+    ("name", "task"),
+    [
+        ("kumo-tabular-small", Task.SURVIVAL),
+        ("tabicl-v2", Task.CLASSIFICATION),  # It would load both networks.
+    ],
+)
+def test_a_task_that_can_not_be_loaded_alone_is_refused(name, task):
+    with pytest.raises(CrakeError, match=name):
+        models.load(name, task)

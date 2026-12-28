@@ -28,7 +28,7 @@ It listens only once its models are loaded, so a server that answers `GET /v1/he
 
 Plan for four parts:
 
-- the weights;
+- the weights. Kumo-Tabular has a network for each task; with `--task classification` or `--task regression` the server loads only one, and refuses the other task;
 - `--max-context-bytes` (4 GiB) for fitted contexts;
 - `--max-request-bytes` (2 GiB) for the bodies and answers of all requests together. This is an estimate, not a hard limit;
 - what a fit or a large predict needs while it runs. Nothing limits this, so test with your largest table and set a memory limit on the process or container.

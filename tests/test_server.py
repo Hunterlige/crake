@@ -1759,7 +1759,7 @@ def test_command_line(monkeypatch):
                 served.append(answer.status_code)
 
     monkeypatch.setattr(server, "LocalEngine", Engine)
-    monkeypatch.setattr(server.models, "load", lambda name: f"backend {name}")
+    monkeypatch.setattr(server.models, "load", lambda name, task: f"backend {name}")
     monkeypatch.setattr(server.uvicorn.Server, "serve", serve)
     monkeypatch.setattr("torch.set_num_threads", threads.append)
     monkeypatch.setattr(server, "_check_port", lambda host, port: None)
@@ -1782,7 +1782,7 @@ def test_command_line(monkeypatch):
 
 
 def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
-    def refuse(name: str) -> None:
+    def refuse(name: str, task: Task | None) -> None:
         raise ModelNotFoundError("accept the terms first")
 
     monkeypatch.setattr(server.models, "load", refuse)
@@ -1794,8 +1794,25 @@ def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
     assert error.endswith("error: accept the terms first")
 
 
+def test_the_task_to_load_is_passed_on(monkeypatch):
+    seen = []
+
+    def refuse(*asked: object) -> None:
+        seen.append(asked)
+        raise ModelNotFoundError("enough")
+
+    monkeypatch.setattr(server.models, "load", refuse)
+    for options in ([], ["--task", "regression"]):
+        with pytest.raises(SystemExit):
+            server.main(["kumo-tabular-small", "--port", "0", *options])
+    name = "kumo-tabular-small"
+    assert seen == [(name, None), (name, Task.REGRESSION)]
+    with pytest.raises(SystemExit, match="2"):
+        server.main(["kumo-tabular-small", "--task", "survival"])
+
+
 def test_a_port_in_use_is_noticed_before_models_load(monkeypatch, capsys):
-    monkeypatch.setattr(server.models, "load", lambda name: pytest.fail("loaded"))
+    monkeypatch.setattr(server.models, "load", lambda *_: pytest.fail("loaded"))
     with socket.create_server(("127.0.0.1", 0)) as taken:
         port = str(taken.getsockname()[1])
         with pytest.raises(SystemExit):

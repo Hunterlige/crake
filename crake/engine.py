@@ -459,7 +459,9 @@ class LocalEngine:
             )
         info = backend.info
         if spec.task not in info.tasks:
-            raise InvalidRequestError(f"{info.id} does not do {spec.task}")
+            raise InvalidRequestError(
+                f"{info.id} does {' and '.join(sorted(info.tasks))} here, not {spec.task}"
+            )
         for name, count, limit in (
             ("context rows", spec.rows.num_rows, info.max_context_rows),
             ("features", len(spec.features), info.max_features),

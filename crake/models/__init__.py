@@ -3,7 +3,7 @@
 import importlib
 from typing import Any
 
-from crake.api import ModelNotFoundError
+from crake.api import CrakeError, ModelNotFoundError, Task
 from crake.backend import Backend
 
 # Each module has `load(model_id) -> Backend`, and is imported only when one of its
@@ -18,9 +18,21 @@ MODULES = {
     "causalpfn-v0": "causalpfn",
     "tabpfn-3.5": "tabpfn",
 }
+# Those with a network for each task, whose `load` also takes the task to load alone.
+_NETWORK_PER_TASK = {"kumo"}
 
 
-def load(model_id: str) -> Backend[Any]:
+def load(model_id: str, task: Task | None = None) -> Backend[Any]:
+    """With `task`, only its network is loaded, and the model refuses other tasks. That
+    saves the memory of the others."""
     if model_id not in MODULES:
         raise ModelNotFoundError(f"unknown model {model_id!r}; use one of {[*MODULES]}")
-    return importlib.import_module(f"crake.models.{MODULES[model_id]}").load(model_id)
+    name = MODULES[model_id]
+    if task is not None and name not in _NETWORK_PER_TASK:
+        able = [i for i, module in MODULES.items() if module in _NETWORK_PER_TASK]
+        raise CrakeError(
+            f"{model_id} can't be loaded for one task, as only {able} can; "
+            "load it without a task"
+        )
+    module = importlib.import_module(f"crake.models.{name}")
+    return module.load(model_id) if task is None else module.load(model_id, task)
