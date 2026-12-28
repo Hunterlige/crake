@@ -4,7 +4,7 @@
 use crate::blas::{In, Out};
 use crate::vector::{Vector, dispatch};
 use std::arch::x86_64::*;
-use std::f32::consts::{FRAC_1_SQRT_2, FRAC_2_PI, FRAC_2_SQRT_PI, LOG2_E};
+use std::f32::consts::{FRAC_2_PI, LOG2_E};
 
 /// Adding it to a small number leaves the nearest integer in the low bits.
 const SHIFT: f32 = 12_582_912.0;
@@ -36,33 +36,28 @@ unsafe fn exp<V: Vector>(x: V) -> V {
     p.times_power(shifted)
 }
 
-/// erf(x), within 2e-7 of it: x p(x^2) up to 1, then 1 - e^p(|x|), where 4 and more give 1.
-/// The polynomials are those of `erf4` in `kernels.rs`.
-#[inline(always)]
-unsafe fn erf<V: Vector>(x: V) -> V {
-    let s = x.mul(x);
-    let s2 = s.mul(s);
-    let p = pair(s, 4.917_559e-3, -5.631_454_4e-4);
-    let p = pair(s, 0.112_801_805, -0.026_711_317).add_product(s2, p);
-    let p = pair(s, FRAC_2_SQRT_PI - 1.0, -0.376_123_25).add_product(s2, p);
-    // Adding x last loses less to rounding than a product with 1.13.
-    let near = x.add_product(p, x);
-
-    let size = x.abs();
-    let t = size.min(V::splat(4.0));
-    let t2 = t.mul(t);
-    let p = pair(t, 0.021_726_865, -2.918_454_1e-3).add_product(t2, V::splat(1.832_476e-4));
-    let p = pair(t, -0.638_388_2, -0.102_885_32).add_product(t2, p);
-    let p = pair(t, -3.745_928e-4, -1.126_949_1).add_product(t2, p);
-    let far = V::splat(1.0).sub(exp(p)).or_sign(x);
-    size.if_above(V::splat(1.0), far, near)
-}
-
-/// PyTorch's exact GELU: x (1 + erf(x / sqrt(2))) / 2. The one place to change it.
+/// PyTorch's exact GELU, within 7e-7 of it, by the polynomial of `gelu4` in `kernels.rs`.
 #[inline(always)]
 unsafe fn gelu_of<V: Vector>(x: V) -> V {
-    let half = x.mul(V::splat(0.5));
-    half.add_product(half, erf(x.mul(V::splat(FRAC_1_SQRT_2))))
+    const TOP: f32 = 5.25;
+    let size = x.abs();
+    let m = size.min(V::splat(TOP));
+    let t = pair(m.mul(m), -1.0, 2.0 / (TOP * TOP));
+    let t2 = t.mul(t);
+    let t4 = t2.mul(t2);
+    let a = pair(t, 1.346_593_5e-1, -6.712_677e-2);
+    let b = pair(t, 4.964_567_7e-2, -3.976_487_7e-2);
+    let c = pair(t, 3.203_397_6e-2, -2.502_758_8e-2);
+    let d = pair(t, 1.851_775_5e-2, -1.283_442e-2);
+    let e = pair(t, 8.496_071e-3, -5.331_781e-3);
+    let f = pair(t, 2.747_245e-3, -1.148_600_6e-3);
+    let g = pair(t, 7.947_730_5e-4, -6.178_418e-4);
+    let low = a.add_product(t2, b).add_product(t4, c.add_product(t2, d));
+    let high = e
+        .add_product(t2, f)
+        .add_product(t4, g.add_product(t2, V::splat(1.951_198_4e-4)));
+    let p = low.add_product(t4.mul(t4), high);
+    x.mul(V::splat(0.5)).add_product(size, m.mul(p))
 }
 
 /// 1 + tanh(x), as 2 / (1 + e^-2x).
@@ -427,7 +422,6 @@ mod tests {
 
     dispatch! { pub fn exp_all(x: *mut f32, n: usize) = exp_with; }
     dispatch! { pub fn exp2_all(x: *mut f32, n: usize) = exp2_with; }
-    dispatch! { pub fn erf_all(x: *mut f32, n: usize) = erf_with; }
 
     macro_rules! over_all {
         ($($name:ident $of:ident)*) => {$(
@@ -439,7 +433,7 @@ mod tests {
             }
         )*};
     }
-    over_all!(exp_with exp exp2_with exp2 erf_with erf);
+    over_all!(exp_with exp exp2_with exp2);
 
     fn grid(from: f32, to: f32) -> Vec<f32> {
         let n = 1 << 20;
@@ -471,17 +465,20 @@ mod tests {
     }
 
     #[test]
-    fn erf_and_gelu_are_exact_to_float32() {
-        let x = grid(-6.0, 6.0);
-        let mut y = x.clone();
-        unsafe { erf_all(y.as_mut_ptr(), y.len()) };
-        let error = worst(&x, &y, |x, y| (y - (1.0 - erfc(x))).abs());
-        assert!(error < 2e-7, "{error}");
+    fn gelu_is_exact_to_float32() {
+        let x = grid(-10.0, 10.0);
         let mut y = x.clone();
         unsafe { gelu(y.as_mut_ptr(), y.len()) };
         let exact = |x: f64| x * erfc(-x * std::f64::consts::FRAC_1_SQRT_2) / 2.0;
-        let error = worst(&x, &y, |x, y| (y - exact(x)).abs() / x.abs().max(1.0));
-        assert!(error < 2e-7, "{error}");
+        let error = worst(&x, &y, |x, y| (y - exact(x)).abs());
+        assert!(error < 7e-7, "{error}");
+        let mut y = [0.0, 1e4, 1e30, -1e4, -1e30, f32::NAN];
+        unsafe { gelu(y.as_mut_ptr(), 6) };
+        assert!(y[0] == 0.0 && y[5].is_nan());
+        for (y, size) in y[1..5].iter().zip([1e4, 1e30, 1e4, 1e30]) {
+            let share = y / size;
+            assert!(share.abs() < 2e-7 || (share - 1.0).abs() < 2e-7, "{y}");
+        }
     }
 
     #[test]

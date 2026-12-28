@@ -89,8 +89,6 @@ pub trait Vector: Copy {
     unsafe fn min(self, x: Self) -> Self;
     unsafe fn max(self, x: Self) -> Self;
     unsafe fn abs(self) -> Self;
-    /// With the signs of `x`, for a `self` that has none.
-    unsafe fn or_sign(self, x: Self) -> Self;
     /// `above` where self > limit, and `other` elsewhere.
     unsafe fn if_above(self, limit: Self, above: Self, other: Self) -> Self;
     unsafe fn sum(self) -> f32;
@@ -177,10 +175,6 @@ impl Vector for __m256 {
         _mm256_andnot_ps(_mm256_set1_ps(-0.0), self)
     }
     #[inline(always)]
-    unsafe fn or_sign(self, x: Self) -> Self {
-        _mm256_or_ps(self, _mm256_and_ps(_mm256_set1_ps(-0.0), x))
-    }
-    #[inline(always)]
     unsafe fn if_above(self, limit: Self, above: Self, other: Self) -> Self {
         _mm256_blendv_ps(other, above, _mm256_cmp_ps::<_CMP_GT_OQ>(self, limit))
     }
@@ -231,6 +225,7 @@ fn mask16(n: usize) -> __mmask16 {
     ((1u32 << n) - 1) as __mmask16
 }
 
+/// The float versions of such operations need AVX512DQ.
 #[inline(always)]
 unsafe fn signs16(x: __m512i) -> __m512i {
     _mm512_and_si512(_mm512_set1_epi32(i32::MIN), x)
@@ -300,12 +295,6 @@ impl Vector for __m512 {
     #[inline(always)]
     unsafe fn abs(self) -> Self {
         _mm512_abs_ps(self)
-    }
-    #[inline(always)]
-    unsafe fn or_sign(self, x: Self) -> Self {
-        // The float versions of these need AVX512DQ.
-        let sign = signs16(_mm512_castps_si512(x));
-        _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(self), sign))
     }
     #[inline(always)]
     unsafe fn if_above(self, limit: Self, above: Self, other: Self) -> Self {

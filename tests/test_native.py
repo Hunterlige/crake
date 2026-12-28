@@ -196,5 +196,6 @@ def test_the_package_builds_without_a_library_elsewhere(
 
 def test_a_linux_wheel_names_the_glibc_it_needs(build_crake, monkeypatch):
     monkeypatch.setattr(build_crake.sys, "platform", "linux")
+    monkeypatch.setattr(build_crake.platform, "machine", lambda: "x86_64")
     build_crake.LIBRARY.write_bytes(b"\0GLIBC_2.2.5\0GLIBC_2.28\0GLIBC_2.4\0")
     assert build_crake._tag() == "py3-none-manylinux_2_28_x86_64"

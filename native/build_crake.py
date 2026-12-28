@@ -121,7 +121,7 @@ def _tag() -> str:
         return f"py3-none-macosx_{MACOS}_0_arm64"
     # The newest version of glibc that the library asks for by name.
     asked = re.findall(rb"GLIBC_2\.(\d+)", LIBRARY.read_bytes())
-    return f"py3-none-manylinux_2_{max(map(int, asked))}_x86_64"
+    return f"py3-none-manylinux_2_{max(map(int, asked))}_{platform.machine()}"
 
 
 def _name_platform(wheel: Path) -> str:
