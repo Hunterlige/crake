@@ -86,6 +86,11 @@ DEFAULT_SESSION_TTL_SECONDS = 3600.0
 _ROWS_PER_STEP = 1024
 _BYTES_PER_STEP = 1 << 20
 _CELLS_PER_STEP = 1 << 16
+# Reading or writing this little takes the event loop some 0.1 ms, less than handing it to
+# another thread, which would also compete for the GIL with every other request.
+_INLINE_BYTES = 1 << 14
+_INLINE_TABLE_BYTES = 1 << 20
+"""An Arrow table can stand for far more than its bytes. Larger ones go to a thread."""
 
 # What requests are taken to need, to keep them within `max_request_bytes`.
 _BODY_COPIES = 3
@@ -444,6 +449,9 @@ def _refuse_infinity(columns: Mapping[str, pa.ChunkedArray], where: str) -> None
         same = {n: c for n, c in columns.items() if c.type == dtype}
         # All columns as one, since each call costs more than checking a short column.
         chunks = [chunk for column in same.values() for chunk in column.chunks]
+        if chunks and sum(map(len, chunks)) <= _CELLS_PER_STEP:
+            # One array of few cells is quicker to make than to check many.
+            chunks = [pa.concat_arrays(chunks)]
         if not pc.any(pc.is_inf(pa.chunked_array(chunks, dtype))).as_py():
             continue
         name = next(n for n, c in same.items() if pc.any(pc.is_inf(c)).as_py())
@@ -969,6 +977,8 @@ class _Query:
     keys: pa.Table | None
     output: _Output
     request_id: str
+    answer_bytes: int
+    """At most what the answer takes."""
 
 
 def _read_query(body: _Body, session: _Session) -> _Query:
@@ -988,6 +998,7 @@ def _read_query(body: _Body, session: _Session) -> _Query:
             f"the answer could take {size} bytes, more than {_MAX_ANSWER_BYTES}; "
             "ask about fewer rows or levels, or use shorter class names and keys"
         )
+    answer_bytes = size
     # The engine refuses more rows, and then holds no result.
     size += min(rows.num_rows, DEFAULT_MAX_QUERY_ROWS) * _result_row_bytes(session)
     body.take(size)
@@ -996,6 +1007,7 @@ def _read_query(body: _Body, session: _Session) -> _Query:
         keys=rows.select([*layout.key]) if layout.key else None,
         output=output,
         request_id=request_id or str(uuid.uuid4()),
+        answer_bytes=answer_bytes,
     )
 
 
@@ -1184,9 +1196,13 @@ class _Share:
             raise OverloadedError("other requests take all the memory for requests")
         self._taken += count
 
-    def release(self) -> None:
-        self._memory.add(-self._taken)
-        self._taken = 0
+    @property
+    def taken(self) -> int:
+        return self._taken
+
+    def release(self, down_to: int = 0) -> None:
+        self._memory.add(down_to - self._taken)
+        self._taken = down_to
 
 
 class _ShareMemory:
@@ -1266,9 +1282,7 @@ class _Server:
         async def answer() -> Response:
             spec, session, query = await self._in_thread(read)
             result = await self._engine.predict(spec, query.rows, namespace=namespace)
-            return _Answer(
-                await self._in_thread(lambda: _write_answer(result, query, session))
-            )
+            return await self._written(result, query, session)
 
         return await _unless_disconnected(request, answer())
 
@@ -1307,8 +1321,8 @@ class _Server:
             raise ContextNotFoundError(f"no open session {session_id!r}")
         self._last_used[session_id] = time.monotonic()
 
-        def read() -> _Query:
-            parsed = self._read(request, body, _QUERY_FIELDS)
+        def read(max_table_bytes: int) -> _Query:
+            parsed = self._read(request, body, _QUERY_FIELDS, max_table_bytes)
             fitted = context.summary
             asked = _read_inference(parsed.payload)
             for name, value, used in zip(
@@ -1321,13 +1335,21 @@ class _Server:
             return _read_query(parsed, session)
 
         async def answer() -> Response:
-            query = await self._in_thread(read)
+            query = None
+            if len(body[0]) <= _INLINE_BYTES:
+                share: _Share = request.state.share
+                taken = share.taken
+                try:
+                    query = read(min(_INLINE_TABLE_BYTES, self._max_body_bytes))
+                except TooLargeError:
+                    # It may only be too large to read here. The thread starts over.
+                    share.release(down_to=taken)
+            if query is None:
+                query = await self._in_thread(lambda: read(self._max_body_bytes))
             result = await context.predict(query.rows)
             if session_id in self._sessions:
                 self._last_used[session_id] = time.monotonic()
-            return _Answer(
-                await self._in_thread(lambda: _write_answer(result, query, session))
-            )
+            return await self._written(result, query, session)
 
         return await _unless_disconnected(request, answer())
 
@@ -1399,9 +1421,23 @@ class _Server:
         return bytes(body), request.headers.get("content-type", "")
 
     def _read(
-        self, request: Request, body: tuple[bytes, str], known: set[str]
+        self,
+        request: Request,
+        body: tuple[bytes, str],
+        known: set[str],
+        max_table_bytes: int | None = None,
     ) -> _Body:
-        return _read_body(*body, known, self._max_body_bytes, request.state.share.take)
+        most = self._max_body_bytes if max_table_bytes is None else max_table_bytes
+        return _read_body(*body, known, most, request.state.share.take)
+
+    async def _written(
+        self, result: Result, query: _Query, session: _Session
+    ) -> Response:
+        if query.answer_bytes <= _INLINE_BYTES:
+            return _Answer(_write_answer(result, query, session))
+        return _Answer(
+            await self._in_thread(lambda: _write_answer(result, query, session))
+        )
 
     async def _in_thread[T](self, work: Callable[[], T]) -> T:
         """Unlike `asyncio.to_thread`, it does not leave running work behind when

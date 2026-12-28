@@ -1139,6 +1139,24 @@ def test_sessions_take_memory_until_they_are_deleted():
     asyncio.run(run())
 
 
+def test_a_query_read_again_on_a_thread_counts_once(monkeypatch):
+    monkeypatch.setattr(server, "_INLINE_TABLE_BYTES", 1)
+
+    async def run() -> None:
+        engine = FakeEngine(classes("no", "yes"))
+        query = {
+            "predict": {"instance_table": base64_table(ipc(ARROW_QUERY))},
+            "metadata": {"note": [[]] * 3000},  # Some 300 kB once read.
+        }
+        assert len(json.dumps(query)) < server._INLINE_BYTES
+        async with client(engine, max_request_bytes=400_000) as http:
+            await http.post("/v1/sessions", json=CREATE)
+            response = await http.post("/v1/sessions/id-0/predictions", json=query)
+            assert response.status_code == 200, response.text
+
+    asyncio.run(run())
+
+
 def test_expired_sessions_can_not_fill_the_memory_for_good():
     async def run() -> None:
         engine = FakeEngine(classes("no", "yes"))
