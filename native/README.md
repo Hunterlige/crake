@@ -37,7 +37,7 @@ A Linux wheel is named after the newest glibc that its library asks for, so buil
 
 1. **Layout.** Weights and keys are stored transposed, so BLAS doesn't repack them on every call.
 2. **Threads.** Query rows and estimators don't read each other, so each thread takes some of them through the whole network. PyTorch splits every operation instead. With too few rows for that, `attend` gives each head a thread. In a fit, a thread takes a block of rows through one layer, up to storing their keys and values for the next.
-3. **Attention.** On an M4 or later, blocks of 4 or more rows use the SME2 kernels in `sme.rs`. They keep the scores of 16 query rows as a panel, which the softmax then runs down. Other rows and Apple CPUs use Accelerate.
+3. **Attention.** On an M4 or later, blocks of 4 or more rows use the SME2 kernels in `sme.rs`. They keep the scores of 16 query rows as a panel, which the softmax then runs down. It runs down once and not twice where the lengths of the queries and keys show that no score can overflow, which takes keys of a known length, as Kumo's are. Other rows and Apple CPUs use Accelerate.
 
 On x86 the first two hold as well. The products there are small kernels of our own, in `x86/blas.rs`: up to 6 rows by 2 vectors at a time with AVX2, or 12 by 2 with AVX-512. The [gemm](https://github.com/sarah-ek/gemm) crate was about as fast in a comparison under emulation, and would add some 25 crates to a library that has none. Attention takes as many query rows at once as keep their scores within 1 MiB. None of these choices has been measured on a real x86 CPU yet.
 

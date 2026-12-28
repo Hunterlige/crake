@@ -260,6 +260,8 @@ pub struct Sizes {
     pub channels: usize,
     /// Rows to attend to.
     pub rows: usize,
+    /// No key of a head is longer than this. Infinite where nothing says so.
+    pub key_length: f32,
 }
 
 /// What a context keeps of one layer.
@@ -363,6 +365,7 @@ pub unsafe fn attend(
             },
             channels: c.channels,
             m: c.rows,
+            key_length: c.key_length,
         };
         let factor = |r: usize| {
             if gate.is_null() {
@@ -387,6 +390,24 @@ struct Head {
     out: Out,
     channels: usize,
     m: usize,
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code))] // Its softmax reads twice so far.
+    key_length: f32,
+}
+
+#[cfg(target_arch = "aarch64")]
+/// The length of the longest of 16 queries, laid out as [channels, 16]. Times the length of a
+/// key, it is the most that their product can be, by the Cauchy-Schwarz inequality.
+unsafe fn longest(queries: *const f32, channels: usize) -> f32 {
+    let mut squares = [vdupq_n_f32(0.0); 4];
+    for channel in 0..channels {
+        for j in 0..4 {
+            let x = vld1q_f32(queries.add(16 * channel + 4 * j));
+            squares[j] = vfmaq_f32(squares[j], x, x);
+        }
+    }
+    let [a, b, c, d] = squares;
+    // Unlike `f32::max`, these keep a NaN.
+    vmaxvq_f32(vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d))).sqrt()
 }
 
 unsafe fn attend_by_row(
@@ -472,10 +493,22 @@ unsafe fn attend_by_panel(
             let at = packed.add(i);
             vst1q_f32(at, vmulq_n_f32(vld1q_f32(at), scale));
         }
+        let mut largest = [f32::INFINITY; PANELS];
+        if h.key_length.is_finite() {
+            for p in 0..panels {
+                largest[p] = longest(packed.add(p * ROWS * c), c) * h.key_length;
+            }
+        }
         sme::sme_scores(packed, h.keys, m * 4, c, m, scores, panels);
         let mut sums = [[1.0; ROWS]; PANELS];
         for p in 0..panels {
-            sums[p] = softmax_panel(scores.add(p * panel), m, rows - p * ROWS);
+            // Not where the queries are NaN either.
+            let softmax = if largest[p] < SAFE_SCORE {
+                softmax_safe_panel
+            } else {
+                softmax_panel
+            };
+            sums[p] = softmax(scores.add(p * panel), m, rows - p * ROWS);
         }
         // Each reads as many panels as fill the unit's four tiles.
         let read_values = match c {
@@ -544,40 +577,98 @@ pub mod tests {
         out
     }
 
+    fn assert_attention(q: &[f32], k: &[f32], sizes: Sizes, within: f32, what: &str) {
+        let (d, scale) = (sizes.heads * sizes.channels, 0.7);
+        let n = q.len() / d;
+        let (v, gate) = (noise(3, k.len()), noise(4, n * sizes.heads));
+        let mut out = vec![f32::NAN; n * d];
+        let shared = Shared::new(out.as_mut_ptr());
+        let context = Shared::new(Context {
+            keys: k.as_ptr(),
+            values: v.as_ptr(),
+            sizes,
+        });
+        share(1, 1, attend_scratch(n, sizes), |_, scratch| unsafe {
+            let (q, gate, out) = (q.as_ptr(), gate.as_ptr(), shared.get());
+            attend(q, context.get(), scale, gate, out, d, n, 1 + n % 3, scratch);
+        });
+        let mut expected = exact_attention(q, k, &v, scale, sizes);
+        for (i, x) in expected.iter_mut().enumerate() {
+            *x *= gate[i / sizes.channels];
+        }
+        assert_close(&out, &expected, within, what);
+    }
+
     #[test]
     fn attention_is_exact() {
         for channels in [8, 16, 32, 64] {
             for m in [1, 17, 64, 65, 300] {
                 for n in [1, 2, 3, 8, 10, 15, 33, 100] {
-                    let sizes = Sizes {
-                        heads: 2,
-                        stored_heads: 1 + m % 2,
-                        channels,
-                        rows: m,
-                    };
                     let d = 2 * channels;
-                    let (q, k, v) = (noise(1, n * d), noise(2, m * d), noise(3, m * d));
-                    let gate = noise(4, n * 2);
-                    let mut out = vec![f32::NAN; n * d];
-                    let shared = Shared::new(out.as_mut_ptr());
-                    let context = Context {
-                        keys: k.as_ptr(),
-                        values: v.as_ptr(),
-                        sizes,
-                    };
-                    let context = Shared::new(context);
-                    share(1, 1, attend_scratch(n, sizes), |_, scratch| unsafe {
-                        let (q, gate) = (q.as_ptr(), gate.as_ptr());
-                        let out = shared.get();
-                        attend(q, context.get(), 0.7, gate, out, d, n, 1 + n % 3, scratch);
-                    });
-                    let mut expected = exact_attention(&q, &k, &v, 0.7, sizes);
-                    for (i, x) in expected.iter_mut().enumerate() {
-                        *x *= gate[i / channels];
+                    let (q, k) = (noise(1, n * d), noise(2, m * d));
+                    // No number is above 1, so no key is longer than this.
+                    for key_length in [f32::INFINITY, (channels as f32).sqrt()] {
+                        let sizes = Sizes {
+                            heads: 2,
+                            stored_heads: 1 + m % 2,
+                            channels,
+                            rows: m,
+                            key_length,
+                        };
+                        let what = format!("{channels} {m} {n} {key_length}");
+                        assert_attention(&q, &k, sizes, 2e-6, &what);
                     }
-                    assert_close(&out, &expected, 2e-6, &format!("{channels} {m} {n}"));
                 }
             }
+        }
+    }
+
+    /// Queries that point along a key or against it reach the largest scores that their
+    /// lengths allow, on both sides of `SAFE_SCORE` and far beyond float32's exponents.
+    #[test]
+    fn attention_is_exact_for_the_largest_scores() {
+        for channels in [16, 32, 64] {
+            for largest in [1.0, 59.9, 60.1, 125.0, 1000.0] {
+                let (n, m) = (64, 300);
+                let mut k = noise(2, m * channels);
+                for j in 0..m {
+                    let length = (0..channels).map(|x| k[x * m + j].powi(2)).sum::<f32>();
+                    (0..channels).for_each(|x| k[x * m + j] /= length.sqrt());
+                }
+                // Lengths differ by panel, so some panels take each way.
+                let q: Vec<f32> = (0..n * channels)
+                    .map(|i| {
+                        let (r, x) = (i / channels, i % channels);
+                        let sign = if r % 2 == 0 { 1.0 } else { -1.0 };
+                        let part = if r / 16 % 2 == 0 { 1.0 } else { 0.1 };
+                        sign * part * largest / (0.7 * LOG2_E) * k[x * m + r]
+                    })
+                    .collect();
+                let sizes = Sizes {
+                    heads: 1,
+                    stored_heads: 1,
+                    channels,
+                    rows: m,
+                    key_length: 1.0,
+                };
+                // A score of float32 is off by its size times 2^-24 or so.
+                let within = 2e-6 + 4e-7 * largest;
+                let what = format!("{channels} {largest}");
+                assert_attention(&q, &k, sizes, within, &what);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn the_longest_query_keeps_a_nan() {
+        for at in [0, 5, 15] {
+            let mut queries = vec![0.0; 16 * 16];
+            queries[3 * 16 + at] = 3.0;
+            queries[7 * 16 + at] = 4.0;
+            assert_eq!(unsafe { longest(queries.as_ptr(), 16) }, 5.0);
+            queries[9 * 16 + at] = f32::NAN;
+            assert!(unsafe { longest(queries.as_ptr(), 16) }.is_nan());
         }
     }
 
@@ -588,6 +679,7 @@ pub mod tests {
             stored_heads: 2,
             channels: 8,
             rows: 11,
+            key_length: f32::INFINITY,
         };
         // Rows 4..11, numbered by row and channel.
         let x: Vec<f32> = (0..7 * 16).map(|i| i as f32).collect();

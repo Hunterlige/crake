@@ -76,11 +76,18 @@ unsafe fn affine(
 
 impl Block {
     pub fn sizes(&self, rows: usize) -> Sizes {
+        let channels = self.width / self.heads;
         Sizes {
             heads: self.heads,
             stored_heads: self.stored_heads,
-            channels: self.width / self.heads,
+            channels,
             rows,
+            // `shape_heads` leaves numbers whose squares have a mean of 1 at most.
+            key_length: if self.rms {
+                (channels as f32).sqrt()
+            } else {
+                f32::INFINITY
+            },
         }
     }
 

@@ -39,7 +39,7 @@ pub unsafe fn exp4(x: float32x4_t) -> float32x4_t {
     vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), exponent))
 }
 
-/// PyTorch's exact GELU, x (1 + erf(x / sqrt(2))) / 2, within 7e-7 of it: x / 2 + |x| m p(m^2),
+/// PyTorch's exact GELU, x (1 + erf(x / sqrt(2))) / 2, within 8e-7 of it: x / 2 + |x| m p(m^2),
 /// where m is |x| up to 5.25. From there on erf is 1 to float32. The polynomial is a minimax
 /// fit made for Crake, in t = 2 m^2 / 5.25^2 - 1, which keeps its terms small.
 #[inline(always)]
@@ -56,7 +56,7 @@ pub unsafe fn gelu4(x: float32x4_t) -> float32x4_t {
         -1.283_442e-2,
         8.496_071e-3,
         -5.331_781e-3,
-        2.747_244_9e-3,
+        2.747_245e-3,
         -1.148_600_6e-3,
         7.947_730_5e-4,
         -6.178_418e-4,
@@ -153,20 +153,36 @@ const SUMMED: usize = 256;
 /// The same for the first `rows` of 16 rows at once, laid out as a panel [n, 16]. Returns
 /// their sums, and 1 for each four that has none of them.
 pub unsafe fn softmax_panel(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
+    softmax_fours::<false>(p, n, rows)
+}
+
+/// Base-2 scores within this of 0 need no largest one: 2^score, a sum of any number of them
+/// and its products with values are far from the ends of float32's range, 2^-126 and 2^128.
+pub const SAFE_SCORE: f32 = 60.0;
+
+/// `softmax_panel` for scores within `SAFE_SCORE` of 0: each becomes 2^score. That reads them
+/// once and not twice, and the shares are the same after the division.
+pub unsafe fn softmax_safe_panel(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
+    softmax_fours::<true>(p, n, rows)
+}
+
+unsafe fn softmax_fours<const SAFE: bool>(p: *mut f32, n: usize, rows: usize) -> [f32; 16] {
     match rows.div_ceil(4) {
-        1 => softmax_fours::<1>(p, n),
-        2 => softmax_fours::<2>(p, n),
-        3 => softmax_fours::<3>(p, n),
-        _ => softmax_fours::<4>(p, n),
+        1 => softmax_of::<1, SAFE>(p, n),
+        2 => softmax_of::<2, SAFE>(p, n),
+        3 => softmax_of::<3, SAFE>(p, n),
+        _ => softmax_of::<4, SAFE>(p, n),
     }
 }
 
 #[inline(always)]
-unsafe fn softmax_fours<const F: usize>(p: *mut f32, n: usize) -> [f32; 16] {
+unsafe fn softmax_of<const F: usize, const SAFE: bool>(p: *mut f32, n: usize) -> [f32; 16] {
     let mut tops = [vdupq_n_f32(f32::NEG_INFINITY); F];
-    for i in 0..n {
-        for j in 0..F {
-            tops[j] = vmaxq_f32(tops[j], vld1q_f32(p.add(16 * i + 4 * j)));
+    if !SAFE {
+        for i in 0..n {
+            for j in 0..F {
+                tops[j] = vmaxq_f32(tops[j], vld1q_f32(p.add(16 * i + 4 * j)));
+            }
         }
     }
     let mut sums = [vdupq_n_f32(0.0); F];
@@ -175,7 +191,8 @@ unsafe fn softmax_fours<const F: usize>(p: *mut f32, n: usize) -> [f32; 16] {
         for i in start..n.min(start + SUMMED) {
             for j in 0..F {
                 let at = p.add(16 * i + 4 * j);
-                let e = power(vld1q_f32(at), tops[j]);
+                let x = vld1q_f32(at);
+                let e = if SAFE { exp2_4(x) } else { power(x, tops[j]) };
                 vst1q_f32(at, e);
                 part[j] = vaddq_f32(part[j], e);
             }
@@ -226,8 +243,9 @@ mod tests {
         }
         let gelu = |x| unsafe { vgetq_lane_f32::<0>(gelu4(vdupq_n_f32(x))) };
         let mut worst = (0.0, 0.0);
-        for i in -1_000_000..=1_000_000 {
-            let x = i as f32 / 1e5;
+        // The worst of all floats up to 10 is no multiple of 1e-5.
+        let steps = (-1_000_000..=1_000_000).map(|i| i as f32 / 1e5);
+        for x in steps.chain([5.133_77]) {
             let exact =
                 x as f64 * unsafe { erfc(x as f64 * -std::f64::consts::FRAC_1_SQRT_2) } / 2.0;
             let error = (gelu(x) as f64 - exact).abs();
@@ -235,7 +253,7 @@ mod tests {
                 worst = (error, x);
             }
         }
-        assert!(worst.0 < 7e-7, "off by {} at {}", worst.0, worst.1);
+        assert!(worst.0 < 8e-7, "off by {} at {}", worst.0, worst.1);
         for x in [10.0, 1e4, 1e30] {
             assert!((gelu(x) / x - 1.0).abs() < 2e-7, "gelu({x}) = {}", gelu(x));
             assert!((gelu(-x) / x).abs() < 2e-7, "gelu(-{x}) = {}", gelu(-x));

@@ -54,6 +54,7 @@ impl Net {
             stored_heads: self.heads,
             channels: self.width / self.heads,
             rows: cache.rows,
+            key_length: f32::INFINITY,
         }
     }
 
