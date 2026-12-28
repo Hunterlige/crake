@@ -49,6 +49,7 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
+from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol
 
 from crake import models, survival
 from crake.api import (
@@ -117,6 +118,7 @@ _MAX_PARTS = 16
 _MAX_SHARING = 8
 _BYTES_PER_SEND = 1 << 16
 """Of an answer: what a client that does not read it can leave uncounted."""
+_MAX_HEADER_BYTES = 1 << 16
 # How long a client may take to send a body or to read an answer.
 _GRACE_SECONDS = 30.0
 _MIN_BYTES_PER_SECOND = 100_000
@@ -1633,6 +1635,41 @@ def create_app(
     )
 
 
+class _Http(HttpToolsProtocol):
+    """httptools reads requests faster than h11, but lets headers and trailers grow without
+    a limit. This one has a limit, as h11 has."""
+
+    _unread = 0
+    """Bytes since the last of a body, or the end of a request."""
+
+    def data_received(self, data: bytes) -> None:
+        self._unread += len(data)
+        super().data_received(data)
+        if self._unread > _MAX_HEADER_BYTES and not self.transport.is_closing():
+            self.send_400_response("The headers are too long.")
+
+    def on_body(self, body: bytes) -> None:
+        self._unread = 0
+        super().on_body(body)
+
+    def on_message_complete(self) -> None:
+        self._unread = 0
+        super().on_message_complete()
+
+
+def _config(app: ASGIApp, host: str, port: int) -> uvicorn.Config:
+    # A log line per request would cost time, and hold the ids of sessions.
+    return uvicorn.Config(app, host=host, port=port, http=_Http, access_log=False)
+
+
+def _new_event_loop() -> asyncio.AbstractEventLoop:
+    if sys.platform == "win32":  # Which uvloop does not support.
+        return asyncio.new_event_loop()
+    import uvloop
+
+    return uvloop.new_event_loop()
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="crake serve")
     parser.add_argument(
@@ -1691,7 +1728,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         torch.set_num_threads(args.threads)
     try:
         _check_port(args.host, args.port)
-        asyncio.run(_serve(args))
+        asyncio.run(_serve(args), loop_factory=_new_event_loop)
     except CrakeError as e:
         parser.exit(1, f"{parser.prog}: error: {e}\n")
     except KeyboardInterrupt:
@@ -1733,9 +1770,7 @@ async def _serve(args: argparse.Namespace) -> None:
             max_request_bytes=args.max_request_bytes,
             allowed_hosts=_allowed_hosts(args.host, args.allowed_host),
         )
-        await uvicorn.Server(
-            uvicorn.Config(app, host=args.host, port=args.port)
-        ).serve()
+        await uvicorn.Server(_config(app, args.host, args.port)).serve()
     finally:
         await engine.close()
 

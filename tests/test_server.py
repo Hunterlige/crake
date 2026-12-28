@@ -5,14 +5,17 @@ import io
 import json
 import socket
 import struct
+import sys
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any
 
 import httpx
 import numpy as np
 import pyarrow as pa
 import pytest
+import uvicorn
 
 from crake import server
 from crake.api import (
@@ -1728,6 +1731,71 @@ def test_other_addresses_take_any_host_unless_told():
     assert server._allowed_hosts("0.0.0.0", []) is None
     assert server._allowed_hosts("0.0.0.0", ["a.example"]) == {"a.example"}
     assert "127.0.0.2" in (server._allowed_hosts("127.0.0.2", []) or ())
+
+
+@pytest.fixture
+def served() -> Iterator[int]:
+    """The port of a server that is set up as `crake serve` does it."""
+    app = server.create_app(FakeEngine(classes("no", "yes")))
+    running = uvicorn.Server(server._config(app, "127.0.0.1", 0))
+
+    def run() -> None:
+        asyncio.run(running.serve(), loop_factory=server._new_event_loop)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    while not running.started:
+        assert thread.is_alive()
+        thread.join(0.01)
+    try:
+        yield running.servers[0].sockets[0].getsockname()[1]
+    finally:
+        running.should_exit = True
+        thread.join()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uvloop does not support Windows")
+def test_serves_on_uvloop():
+    loop = server._new_event_loop()
+    loop.close()
+    assert type(loop).__module__ == "uvloop"
+
+
+def test_requests_are_answered_and_not_logged(served, capfd):
+    body = {**CLASSIFICATION, "metadata": {"note": "x" * 300_000}}
+    with httpx.Client(base_url=f"http://127.0.0.1:{served}") as http:
+        for _ in range(2):  # On one connection.
+            assert http.post("/v1/predictions", json=body).status_code == 200
+        assert http.get("/v1/health/ready").status_code == 200
+        # Long headers are fine up to the limit.
+        long = {"x-long": "x" * 50_000}
+        assert http.get("/v1/health/ready", headers=long).status_code == 200
+    out, err = capfd.readouterr()
+    assert "/v1/" not in out + err
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        b"GET /v1/health/ready HTTP/1.1\r\nHost: 127.0.0.1\r\nx-long: ",
+        b"GET /",
+        (
+            b"POST /v1/predictions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n1\r\n{\r\n0\r\nx-trailer: "
+        ),
+    ],
+    ids=["header", "path", "trailer"],
+)
+def test_headers_without_an_end_are_refused(served, start):
+    with socket.create_connection(("127.0.0.1", served), timeout=10) as client:
+        client.sendall(start)
+        try:
+            for _ in range(100):
+                client.sendall(b"x" * 4096)
+                time.sleep(0.001)
+        except OSError:
+            return  # Closed before all of it was sent.
+        pytest.fail("the server read 400 KB of headers")
 
 
 def test_command_line(monkeypatch):

@@ -18,6 +18,7 @@ Please include the version, what an attacker can do, and the smallest request or
 | --- | --- |
 | A web page in a browser on the same machine | Requests from another `Origin`, or for a `Host` that is not a local name, get a 403. On an address that is not local, name the hosts with `--allowed-host`. |
 | One tenant reading another's data | With `--namespace-header`, sessions and reused fits belong to one namespace. Another namespace gets the answer it would get for a session that never existed. Session ids are 192 random bits. |
+| Headers without an end | A request whose headers pass 64 KiB gets a 400, and its connection is closed. |
 | Malformed bodies | JSON is checked field by field. Arrow is validated before it is read; compressed, delta-encoded and nested columns are refused. |
 | Small requests that need much memory | Limits on the body, on the decoded table, on JSON values and on the answer. |
 | Many requests that are each within the limits | An estimate of what all requests need together may not exceed `--max-request-bytes` (2 GiB). Beyond it they get a 503. |
@@ -31,7 +32,7 @@ Please include the version, what an attacker can do, and the smallest request or
 - **Load is visible.** From its own waiting times and 503s, a tenant can tell that others are busy, though not with what.
 - **Connections.** Any number may be open, and one that never completes its headers is not closed.
 - **A missing namespace header.** Such requests share one namespace. A session in it is open to anyone who knows its id and also sends no header.
-- **The log** holds the ids of sessions, in the paths of requests. It can also hold parts of a caller's data, in the traceback of an unexpected error.
+- **The log** can hold parts of a caller's data, in the traceback of an unexpected error. It has no line per request, so log those at the gateway if you need them.
 
 ## The client
 

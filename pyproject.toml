@@ -27,6 +27,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
+    "httptools",
     "httpx",
     "huggingface-hub",
     "numpy",
@@ -37,6 +38,7 @@ dependencies = [
     "starlette",
     "torch>=2.7",
     "uvicorn",
+    "uvloop; sys_platform != 'win32'",
 ]
 
 [project.scripts]
