@@ -55,6 +55,9 @@ SIZES = {
     "large": Size(256, 6, 256, 1024, 24, 16, 2),
 }
 
+_SMALL = 1 << 16
+"""Numbers in the largest weight, the inducing points, that is not a linear layer's."""
+
 _NAMES = (
     ("y_emb.", "labels."),
     ("y_lin.", "labels."),
@@ -237,8 +240,14 @@ def load(size: str, task: Task) -> KumoNetwork:
     classified = task is Task.CLASSIFICATION
     file = f"{size}/{'classifier' if classified else 'regressor'}.pt"
     path = hf_hub_download(REPO, file, revision=REVISION)
-    weights = rename(torch.load(path, map_location="cpu", weights_only=True), _NAMES)
-    weights = {k: v for k, v in weights.items() if "_transform." not in k}
+    # Mapped, a weight that the loops copy into another layout is never in memory twice.
+    # They keep the small ones as they are, whose copies let go of the file.
+    weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    weights = {
+        name: weight.clone() if weight.numel() <= _SMALL else weight
+        for name, weight in rename(weights, _NAMES).items()
+        if "_transform." not in name
+    }
     with without_values():
         network = KumoNetwork(SIZES[size], CLASSES if classified else 0)
     network.load_state_dict(weights, assign=True)
