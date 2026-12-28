@@ -13,7 +13,7 @@ import secrets
 import sys
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from math import inf
@@ -97,6 +97,24 @@ class _Reply[T]:
             # reply. Such a cycle would keep rows and fits until garbage is collected.
             self.future = None
             del future
+
+
+def _send(answers: Iterable[tuple[_Reply[Any], object]]) -> None:
+    """As each reply's own `send`, but each event loop wakes up once for all of its own."""
+    by_loop: dict[asyncio.AbstractEventLoop, list[tuple[Any, object]]] = {}
+    for reply, answer in answers:
+        if (future := reply.future) is not None:
+            by_loop.setdefault(future.get_loop(), []).append((future, answer))
+    for loop, settled in by_loop.items():
+        try:
+            loop.call_soon_threadsafe(_settle_all, settled)
+        except RuntimeError:
+            pass  # Closed, so nobody is waiting.
+
+
+def _settle_all(answers: list[tuple[asyncio.Future[Any], object]]) -> None:
+    for future, answer in answers:
+        _settle(future, answer)
 
 
 def _settle(future: asyncio.Future[Any], answer: object) -> None:
@@ -657,8 +675,7 @@ class LocalEngine:
                 group[0].reply.send(e)
                 return rest
         else:
-            for request, answer in zip(group, answers, strict=True):
-                request.reply.send(answer)
+            _send(zip((r.reply for r in group), answers, strict=True))
             return rest
         # Halving finds the one at fault in few calls, and the others stay merged.
         half = len(group) // 2
