@@ -25,7 +25,16 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.17"
+      # The runner has Rust, so this builds the compiled loops too.
       - run: uv sync --locked --all-extras
+      - run: cargo test --release --locked --manifest-path native/Cargo.toml
+      - name: The same with AVX2, where the runner has AVX-512
+        run: cargo test --release --locked --manifest-path native/Cargo.toml
+        env:
+          CRAKE_AVX512: "0"
+      - run: uv run --no-sync python -c "from crake import native; print(native.instructions(native.library()))"
+        env:
+          CRAKE_NATIVE: "1" # Fails without them.
       - run: uv run --no-sync ruff check --output-format=github
       - run: uv run --no-sync ruff format --check
       - run: uv run --no-sync pyright
@@ -68,8 +77,11 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.12.17"
-      # Builds the wheel from the sdist, so this also checks that the sdist is complete.
+      # Builds the wheel from the sdist, so this also checks that the sdist is complete. It is
+      # for every platform, so without the compiled loops.
       - run: uv build
+        env:
+          CRAKE_NATIVE: "0"
       - name: Refuse dependencies on URLs, as PyPI does
         run: |
           unzip -p dist/*.whl '*/METADATA' > metadata.txt

@@ -21,7 +21,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
-  # The compiled loops for Apple silicon. Everyone else gets the wheel that `ci` built.
+  # The compiled loops for Apple silicon, and below for Linux. Everyone else gets the wheel that `ci` built.
   macos:
     needs: ci
     runs-on: macos-15 # The oldest that the loops support.
@@ -54,9 +54,51 @@ jobs:
           name: dist-macos
           path: dist/*.whl
 
+  linux:
+    needs: ci
+    runs-on: ubuntu-latest
+    # Its glibc is as old as PyTorch's wheels support, and the wheel's name says what the build
+    # links to.
+    container: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON: /opt/python/cp313-cp313/bin/python
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.17"
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.100.1
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: sdist/
+      - run: uv build --wheel --out-dir dist sdist/*.tar.gz
+      - run: auditwheel show dist/*.whl
+      - name: Test the compiled loops as installed from the wheel
+        run: |
+          uv sync --locked --no-install-project
+          uv pip install --no-deps dist/crake-*-py3-none-manylinux_2_*_x86_64.whl
+          cd "$RUNNER_TEMP" # Where `crake` is the installed one and not the checkout.
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "from crake import native; assert native.library()"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -m "not weights" "$GITHUB_WORKSPACE"/tests/test_native*.py
+        env:
+          HF_HUB_OFFLINE: "1"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: dist/*.whl
+
   publish:
     if: github.event_name == 'push'
-    needs: [ci, macos]
+    needs: [ci, macos, linux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:

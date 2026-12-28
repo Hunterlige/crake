@@ -18,11 +18,13 @@
 //! A pass is an estimator: it has columns in an order of its own, and keys of its own.
 
 use crate::blas::Matrix;
+#[cfg(target_arch = "x86_64")]
+use crate::blas::multiply;
 use crate::kernels::softmax_row;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::sme;
 use crate::team::{Scratch, Shared, share};
+#[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::f32::consts::LOG2_E;
 use std::ptr::{copy_nonoverlapping, null};
@@ -492,6 +494,18 @@ unsafe fn attend_short(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe fn multiply_short(
+    alpha: f32,
+    a: Matrix<*const f32>,
+    b: Matrix<*const f32>,
+    out: Matrix<*mut f32>,
+    sizes: (usize, usize, usize),
+) {
+    multiply(alpha, a, b, 0.0, out, sizes, 0);
+}
+
+#[cfg(target_arch = "aarch64")]
 /// out [n, outputs] = alpha * a [n, inputs] * b [inputs, outputs]. Outputs are rounded up to a
 /// multiple of 4.
 unsafe fn multiply_short(
@@ -532,6 +546,7 @@ unsafe fn multiply_short(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 /// R rows of 4 V outputs.
 #[inline(always)]
 unsafe fn tile<const R: usize, const V: usize>(
@@ -558,6 +573,7 @@ unsafe fn tile<const R: usize, const V: usize>(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 /// One row of 4 V outputs, in 4 sums, so that additions do not wait for each other.
 #[inline(always)]
 unsafe fn tile_of_one<const V: usize>(
@@ -605,7 +621,7 @@ impl Plan {
         let threads = threads.max(1);
         let even = passes.is_multiple_of(threads) || threads.is_multiple_of(passes);
         let together = passes.div_ceil(threads) * rows;
-        if passes > threads && together <= ROWS_TOGETHER && (even || rows < sme::ROWS) {
+        if passes > threads && together <= ROWS_TOGETHER && (even || rows < TOGETHER) {
             return Self {
                 groups: threads,
                 block: rows.min(MAX_ROWS),
@@ -615,7 +631,7 @@ impl Plan {
         let jobs = if even { threads } else { 2 * threads };
         let most = jobs.div_ceil(passes).min(rows);
         let each = rows.div_ceil(most);
-        if each > sme::ROWS {
+        if each > TOGETHER {
             // There are 16 rows or more for every job. Whole panels of 16 are the fastest,
             // but not for 2 or 3 threads, which wait longest for an uneven part. One pass
             // keeps many threads busiest with the smallest blocks.
@@ -623,9 +639,9 @@ impl Plan {
             let block = if threads < 4 {
                 each
             } else if passes == 1 && threads >= 8 {
-                sme::ROWS
+                TOGETHER
             } else {
-                each.next_multiple_of(sme::ROWS)
+                each.next_multiple_of(TOGETHER)
             };
             return Self {
                 groups: passes,
@@ -644,7 +660,7 @@ impl Plan {
             let quarters = if block < 4 {
                 block + 1
             } else {
-                4 * block.div_ceil(sme::ROWS)
+                4 * block.div_ceil(TOGETHER)
             };
             4 * CELL_ROWS * columns * block * turns / passes + context * blocks * quarters
         };
@@ -837,10 +853,11 @@ impl Fit {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
 
+    // For blocks of Apple's 16 rows.
     #[test]
     fn predicts_are_cut_for_the_threads() {
         let plan = |threads, passes, rows, columns, context| {

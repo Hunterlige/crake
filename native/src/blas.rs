@@ -36,6 +36,7 @@ unsafe extern "C" {
         y: *mut f32,
         incy: i32,
     );
+    fn vvsincosf(sines: *mut f32, cosines: *mut f32, x: *const f32, n: *const i32);
     fn BLASSetThreading(threading: u32) -> i32;
     fn BLASGetThreading() -> u32;
 }
@@ -51,6 +52,11 @@ pub fn use_one_thread() -> u32 {
 
 pub fn restore_threading(before: u32) {
     unsafe { BLASSetThreading(before) };
+}
+
+/// Sines and cosines of x [n].
+pub unsafe fn sincos(sines: *mut f32, cosines: *mut f32, x: *const f32, n: usize) {
+    vvsincosf(sines, cosines, x, &(n as i32));
 }
 
 /// A matrix whose rows start `step` floats apart.

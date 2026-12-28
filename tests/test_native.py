@@ -3,6 +3,7 @@ import logging
 import os
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +22,7 @@ compiled_only = pytest.mark.skipif(
 @compiled_only
 def test_the_library_is_up_to_date():
     built = native.LIBRARY.stat().st_mtime
-    changed = [f.name for f in SOURCES.glob("*.rs") if f.stat().st_mtime > built]
+    changed = [f.name for f in SOURCES.rglob("*.rs") if f.stat().st_mtime > built]
     assert not changed, "run `python native/build_crake.py`"
 
 
@@ -47,6 +48,13 @@ def test_a_library_for_another_platform_is_logged(install_without, caplog):
     install_without.write_bytes(b"not a library")
     assert native.library() is None
     assert len(caplog.records) == 1
+
+
+def test_a_cpu_without_the_instructions_is_logged(install_without, monkeypatch, caplog):
+    loops = SimpleNamespace(crake_instructions=lambda: None)
+    monkeypatch.setattr(native.ctypes, "CDLL", lambda path: loops)
+    assert native.library() is None
+    assert "this CPU has no AVX2 and FMA" in caplog.text
 
 
 def test_the_environment_forces_either_path(install_without, monkeypatch, caplog):
@@ -158,12 +166,35 @@ def test_a_compiled_block_equals_pytorch(name):
             torch.testing.assert_close(out, expected[:rows], atol=1e-5, rtol=1e-5)
 
 
-def test_the_package_builds_without_a_library_elsewhere(monkeypatch, tmp_path):
+@pytest.fixture
+def build_crake(monkeypatch, tmp_path):
     # The build backend is not part of the package.
     monkeypatch.syspath_prepend(str(SOURCES.parent))
     build_crake = importlib.import_module("build_crake")
     monkeypatch.setattr(build_crake, "LIBRARY", tmp_path / native.LIBRARY.name)
-    monkeypatch.setattr(build_crake.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv(native.MODE, raising=False)
+    return build_crake
+
+
+@pytest.mark.parametrize("reason", ["platform", "environment", "no Rust", "old Rust"])
+def test_the_package_builds_without_a_library_elsewhere(
+    build_crake, monkeypatch, tmp_path, reason
+):
+    if reason == "platform":
+        monkeypatch.setattr(build_crake.platform, "machine", lambda: "riscv64")
+    elif reason == "environment":
+        monkeypatch.setenv(native.MODE, "0")
+    else:
+        found = "cargo" if reason == "old Rust" else None
+        monkeypatch.setattr(build_crake, "_unsupported", lambda: None)
+        monkeypatch.setattr(build_crake.shutil, "which", lambda name: found)
+        monkeypatch.setattr(build_crake, "_version", lambda cargo: (1, 88))
     build_crake.LIBRARY.write_bytes(b"built elsewhere")
     assert not build_crake.build_library()
     assert os.listdir(tmp_path) == []
+
+
+def test_a_linux_wheel_names_the_glibc_it_needs(build_crake, monkeypatch):
+    monkeypatch.setattr(build_crake.sys, "platform", "linux")
+    build_crake.LIBRARY.write_bytes(b"\0GLIBC_2.2.5\0GLIBC_2.28\0GLIBC_2.4\0")
+    assert build_crake._tag() == "py3-none-manylinux_2_28_x86_64"

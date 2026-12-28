@@ -14,7 +14,7 @@
 //! Adapted from structured-data-models (Apache-2.0) and rewritten in Rust; see
 //! THIRD_PARTY_NOTICES.md.
 
-use crate::blas::{Matrix, multiply};
+use crate::blas::{Matrix, multiply, sincos};
 use crate::kernels::softmax_row;
 use crate::kumo_recipe::Column;
 use crate::ops::*;
@@ -32,11 +32,6 @@ const READOUTS: usize = 4;
 const TOKENS: usize = 512;
 /// Rows per job of the blocks that read other rows.
 const FIT_ROWS: usize = 32;
-
-#[link(name = "Accelerate", kind = "framework")]
-unsafe extern "C" {
-    fn vvsincosf(sines: *mut f32, cosines: *mut f32, x: *const f32, n: *const i32);
-}
 
 /// Weights are [inputs, outputs]. Pairs are for numbers and for categories.
 #[repr(C)]
@@ -198,8 +193,7 @@ impl Net {
                         }
                     }
                 }
-                let count = (columns * GROUP * FREQUENCIES) as i32;
-                vvsincosf(sines, cosines, angles, &count);
+                sincos(sines, cosines, angles, columns * GROUP * FREQUENCIES);
                 for column in 0..columns {
                     // All three values go through the same layer, so their waves add up.
                     let to = waves.add((r * columns + column) * WAVES);

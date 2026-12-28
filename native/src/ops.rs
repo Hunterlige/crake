@@ -5,15 +5,23 @@
 //! multiples of 4, and those of normalised vectors of 16.
 
 use crate::blas::{In, Matrix, Out, multiply};
+#[cfg(target_arch = "aarch64")]
 use crate::kernels::*;
+#[cfg(target_arch = "x86_64")]
+pub use crate::kernels::{
+    gelu, layer_norm, rms_norm, rotate, silu_times, softmax_row, times_one_plus_tanh, transpose,
+};
+#[cfg(target_arch = "aarch64")]
 use crate::sme;
 use crate::team::{Scratch, Shared, share};
+#[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::f32::consts::LOG2_E;
 
 /// Up to this many rows are faster through a linear layer one at a time.
 const ROWS_BY_VECTOR: usize = 4;
 
+#[cfg(target_arch = "aarch64")]
 /// (x - mean) / sqrt(variance + eps) * gain + bias, per row.
 pub unsafe fn layer_norm(
     x: *const f32,
@@ -45,6 +53,7 @@ pub unsafe fn layer_norm(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 /// x / sqrt(mean of x^2 + eps) * scale * gain, per row. `out` may be `x`.
 pub unsafe fn rms_norm(
     x: *const f32,
@@ -109,6 +118,7 @@ pub unsafe fn sigmoid(x: *mut f32, n: usize) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 /// out = silu(gate) * x, where silu(u) = u / (1 + e^-u).
 pub unsafe fn silu_times(gate: *const f32, x: *const f32, out: *mut f32, n: usize) {
     let one = vdupq_n_f32(1.0);
@@ -120,12 +130,23 @@ pub unsafe fn silu_times(gate: *const f32, x: *const f32, out: *mut f32, n: usiz
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub unsafe fn gelu(x: *mut f32, n: usize) {
     for i in (0..n).step_by(4) {
         vst1q_f32(x.add(i), gelu4(vld1q_f32(x.add(i))));
     }
 }
 
+/// x *= 1 + tanh(gate)
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn times_one_plus_tanh(x: *mut f32, gate: *const f32, n: usize) {
+    for i in (0..n).step_by(4) {
+        let factor = one_plus_tanh4(vld1q_f32(gate.add(i)));
+        vst1q_f32(x.add(i), vmulq_f32(vld1q_f32(x.add(i)), factor));
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 /// Rotary position embedding of x [n, heads, channels]: row r turns by the angles of token
 /// `r % tokens`, whose cosines and sines are [tokens, channels / 2]. Channel i pairs with
 /// i + channels / 2.
@@ -154,6 +175,7 @@ pub unsafe fn rotate(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 /// `out`'s row j is x's column j, for x [n, m].
 pub unsafe fn transpose(x: In, out: Out, n: usize, m: usize) {
     let (from, to) = (
@@ -250,20 +272,48 @@ pub struct Context {
     pub sizes: Sizes,
 }
 
+#[cfg(target_arch = "aarch64")]
 /// From this many query rows on, the SME kernels are faster than BLAS.
 const SME_ROWS: usize = 2;
+#[cfg(target_arch = "aarch64")]
 /// Panels scored before their softmax. Each switch to the matrix unit and back costs time,
 /// but the scores should stay within the L2 cache.
 const PANELS: usize = 4;
 
+/// Query rows that attention reads the keys for at once. Blocks of rows are a multiple of it.
+#[cfg(target_arch = "aarch64")]
+pub const TOGETHER: usize = sme::ROWS;
+/// Fills one tile of a product with AVX-512, and two with AVX2.
+#[cfg(target_arch = "x86_64")]
+pub const TOGETHER: usize = 12;
+
 /// The most query rows that `attend` takes at once.
-pub const MAX_ROWS: usize = 128;
+pub const MAX_ROWS: usize = 128usize.next_multiple_of(TOGETHER);
+
+/// Scores that stay within the L2 cache between their product, softmax and use: 1 MiB, the
+/// least that server CPUs with AVX-512 have. Not measured yet.
+#[cfg(target_arch = "x86_64")]
+const SCORES: usize = 1 << 18;
+
+/// How many of `n` query rows go together, to keep the scores of `rows` keys within that.
+#[cfg(target_arch = "x86_64")]
+fn rows_in_cache(n: usize, rows: usize) -> usize {
+    let blocks = SCORES / (rows * TOGETHER).max(1);
+    n.min(blocks.max(1) * TOGETHER)
+}
 
 /// Pairs of a query and a key, over all heads, from which `attend` takes more than one thread:
 /// one row that reads 1,000 others through 8 heads. It was no slower in any case measured.
 const PAIRS_TO_SHARE: usize = 1 << 13;
 
 /// Floats that `attend` takes of its scratch.
+#[cfg(target_arch = "x86_64")]
+pub fn attend_scratch(n: usize, c: Sizes) -> usize {
+    rows_in_cache(n, c.rows) * c.rows
+}
+
+/// Floats that `attend` takes of its scratch.
+#[cfg(target_arch = "aarch64")]
 pub fn attend_scratch(n: usize, c: Sizes) -> usize {
     let panels = PANELS * sme::ROWS * (c.rows.next_multiple_of(sme::KEYS) + 2 * c.channels);
     panels.max(n * c.rows)
@@ -287,6 +337,9 @@ pub unsafe fn attend(
 ) {
     assert!(n <= MAX_ROWS);
     let c = context.sizes;
+    #[cfg(target_arch = "x86_64")]
+    let run = attend_in_cache;
+    #[cfg(target_arch = "aarch64")]
     let run = if n >= SME_ROWS && matches!(c.channels, 16 | 32 | 64) && sme::available() {
         attend_by_panel
     } else {
@@ -361,6 +414,33 @@ unsafe fn attend_by_row(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+unsafe fn attend_in_cache(
+    h: &Head,
+    scale: f32,
+    factor: &dyn Fn(usize) -> f32,
+    n: usize,
+    scratch: Scratch,
+) {
+    let few = rows_in_cache(n, h.m).max(1);
+    for first in (0..n).step_by(few) {
+        let part = Head {
+            q: Matrix {
+                at: h.q.at.add(first * h.q.step),
+                ..h.q
+            },
+            out: Matrix {
+                at: h.out.at.add(first * h.out.step),
+                ..h.out
+            },
+            ..*h
+        };
+        let n = few.min(n - first);
+        attend_by_row(&part, scale, &|r| factor(first + r), n, scratch);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
 unsafe fn attend_by_panel(
     h: &Head,
     scale: f32,

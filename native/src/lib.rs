@@ -12,17 +12,27 @@
     clippy::needless_range_loop
 )]
 
-#[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
-compile_error!("only Apple silicon has kernels so far");
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_os = "macos")
+)))]
+compile_error!("only Apple silicon and x86-64 have kernels so far");
 
+#[cfg_attr(target_arch = "x86_64", path = "x86/blas.rs")]
 mod blas;
+mod cpu;
+#[cfg_attr(target_arch = "x86_64", path = "x86/kernels.rs")]
 mod kernels;
 mod kumo;
 mod kumo_recipe;
 mod ops;
 mod sdm;
+#[cfg(target_arch = "aarch64")]
 mod sme;
 mod survivalpfn;
 mod tabdpt;
 mod tabicl;
 mod team;
+#[cfg(target_arch = "x86_64")]
+#[path = "x86/vector.rs"]
+mod vector;

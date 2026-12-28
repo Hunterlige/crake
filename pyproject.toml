@@ -70,11 +70,11 @@ explicit = true
 
 [tool.uv]
 # `uv sync` rebuilds the package, and so the library, when one of these changes.
-cache-keys = [{ file = "pyproject.toml" }, { file = "native/Cargo.*" }, { file = "native/build_crake.py" }, { file = "native/src/*.rs" }]
+cache-keys = [{ file = "pyproject.toml" }, { file = "native/Cargo.*" }, { file = "native/build_crake.py" }, { file = "native/src/**/*.rs" }]
 
 [tool.uv.build-backend]
 module-root = ""
-source-include = ["native/Cargo.toml", "native/Cargo.lock", "native/build_crake.py", "native/src/*.rs"]
+source-include = ["native/Cargo.toml", "native/Cargo.lock", "native/build_crake.py", "native/src/**/*.rs"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "bench/test_bench.py"]

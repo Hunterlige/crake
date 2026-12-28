@@ -4,3 +4,4 @@ bench/data/
 bench/out/
 native/target/
 crake/native/*.dylib
+crake/native/*.so

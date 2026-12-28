@@ -8,10 +8,8 @@
 //! THIRD_PARTY_NOTICES.md.
 
 use crate::blas::{Matrix, multiply};
-use crate::kernels::one_plus_tanh4;
 use crate::ops::*;
 use crate::team::{Scratch, Shared, share, share_queries};
-use std::arch::aarch64::*;
 use std::ptr::null;
 
 const LAYER_NORM_EPS: f32 = 1e-5;
@@ -139,10 +137,7 @@ impl Block {
             gelu(up, n * heads * GATE);
             let (weight, bias) = (self.gate_down, self.gate_down_bias);
             affine(up, weight, bias, gate, n * heads, GATE, c);
-            for i in (0..n * d).step_by(4) {
-                let v = vmulq_f32(vld1q_f32(q.add(i)), one_plus_tanh4(vld1q_f32(gate.add(i))));
-                vst1q_f32(q.add(i), v);
-            }
+            times_one_plus_tanh(q, gate, n * d);
         }
         if !self.factor.is_null() {
             for r in 0..n {

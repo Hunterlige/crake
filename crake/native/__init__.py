@@ -7,6 +7,7 @@ PyTorch when it gets None: there is no library, or none of its kernels fit the n
 import ctypes
 import logging
 import os
+import sys
 from collections.abc import Iterator, Sequence
 from functools import cache
 from pathlib import Path
@@ -16,7 +17,9 @@ from torch import Tensor
 
 logger = logging.getLogger(__name__)
 
-LIBRARY = Path(__file__).with_name("libcrake_native.dylib")
+LIBRARY = Path(__file__).with_name(
+    "libcrake_native" + (".dylib" if sys.platform == "darwin" else ".so")
+)
 MODE = "CRAKE_NATIVE"
 """The environment variable that a model reads when it loads: 0 runs PyTorch, 1 fails where
 the compiled loops can't run, and without it they run where they can."""
@@ -40,12 +43,23 @@ def library() -> ctypes.CDLL | None:
 @cache
 def _load() -> ctypes.CDLL | None:
     try:
-        return ctypes.CDLL(str(LIBRARY))
+        loops = ctypes.CDLL(str(LIBRARY))
     except OSError as error:
-        # Also when it is there but needs a newer macOS.
+        # Also when it is there but needs a newer macOS or glibc.
         reason = error if LIBRARY.exists() else "this install has none"
-        logger.warning("no compiled loops, so models run on PyTorch: %s", reason)
-        return None
+    else:
+        if instructions(loops):
+            return loops
+        reason = "this CPU has no AVX2 and FMA"
+    logger.warning("no compiled loops, so models run on PyTorch: %s", reason)
+    return None
+
+
+def instructions(loops: ctypes.CDLL) -> str | None:
+    """Which vector instructions the loops use on this CPU, or None if they can't run."""
+    loops.crake_instructions.restype = ctypes.c_char_p
+    name: bytes | None = loops.crake_instructions()
+    return name.decode() if name else None
 
 
 def unsupported(network: str, reason: str) -> None:

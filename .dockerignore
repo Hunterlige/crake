@@ -1,7 +1,11 @@
 # Only what the image is built from.
 *
 !crake
+crake/native/*.dylib
+crake/native/*.so
 !native/build_crake.py
+!native/Cargo.*
+!native/src
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !README.md

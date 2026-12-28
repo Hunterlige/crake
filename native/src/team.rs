@@ -3,8 +3,8 @@
 //! Calls may overlap: each borrows idle threads, and starts new ones when too few are idle.
 //! Like Accelerate and OpenMP, none of this survives a `fork` without an `exec`.
 
-use crate::ops::MAX_ROWS;
-use crate::{blas, sme};
+use crate::blas;
+use crate::ops::{MAX_ROWS, TOGETHER};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -83,8 +83,8 @@ pub fn share_queries(
     // Reading a pass's keys is worth a thread even for one row.
     let teams = threads.min((passes * rows / MIN_ROWS).max(passes)).max(1);
     let mut block = (passes * rows).div_ceil(teams).min(rows).min(MAX_ROWS);
-    if block > sme::ROWS {
-        block = block.next_multiple_of(sme::ROWS);
+    if block > TOGETHER {
+        block = block.next_multiple_of(TOGETHER);
     }
     let blocks = rows.div_ceil(block);
     share(teams, passes * blocks, scratch(block), |j, scratch| {

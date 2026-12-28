@@ -13,6 +13,7 @@ import importlib
 import io
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -22,21 +23,24 @@ from types import ModuleType
 from typing import Any
 
 NATIVE = Path(__file__).parent
-LIBRARY = NATIVE.parent / "crake/native/libcrake_native.dylib"
+SUFFIX = ".dylib" if sys.platform == "darwin" else ".so"
+LIBRARY = NATIVE.parent / f"crake/native/libcrake_native{SUFFIX}"
 # The oldest macOS with `BLASSetThreading`.
 MACOS = 15
-TAG = f"py3-none-macosx_{MACOS}_0_arm64"
+# The oldest Rust with AVX-512.
+RUST = (1, 89)
 
 
 def build_library() -> bool:
     """Whether there is one now. Fails if Rust is there but the build fails."""
     LIBRARY.unlink(missing_ok=True)
-    if (sys.platform, platform.machine()) != ("darwin", "arm64"):
-        reason = "they need Apple silicon"
-    elif int(platform.mac_ver()[0].split(".")[0]) < MACOS:
-        reason = f"they need macOS {MACOS}"
-    elif not (cargo := shutil.which("cargo")):
+    cargo = shutil.which("cargo")
+    if reason := _unsupported():
+        pass
+    elif not cargo:
         reason = "there is no cargo"
+    elif _version(cargo) < RUST:
+        reason = f"they need Rust {RUST[0]}.{RUST[1]}"
     else:
         target = NATIVE / "target"
         subprocess.run(
@@ -54,6 +58,30 @@ def build_library() -> bool:
         return True
     print(f"crake without its compiled loops: {reason}", file=sys.stderr)
     return False
+
+
+def _unsupported() -> str | None:
+    """Why this machine can't build them, if it can't."""
+    if os.environ.get("CRAKE_NATIVE") == "0":
+        return "CRAKE_NATIVE is 0"
+    match sys.platform, platform.machine():
+        case "darwin", "arm64":
+            if int(platform.mac_ver()[0].split(".")[0]) < MACOS:
+                return f"they need macOS {MACOS}"
+        case "linux", "x86_64":
+            if platform.libc_ver()[0] != "glibc":
+                return "they need glibc"
+        case _:
+            return "they need Apple silicon, or x86-64 with Linux"
+    return None
+
+
+def _version(cargo: str) -> tuple[int, ...]:
+    out = subprocess.run(
+        [cargo, "--version"], cwd=NATIVE, stdout=subprocess.PIPE, check=True, text=True
+    ).stdout
+    # "cargo 1.89.0 (c24e10642 2025-06-23)"
+    return tuple(int(part) for part in out.split()[1].split(".")[:2])
 
 
 def build_wheel(
@@ -88,11 +116,20 @@ def _uv_build() -> ModuleType:
     return importlib.import_module("uv_build")
 
 
+def _tag() -> str:
+    if sys.platform == "darwin":
+        return f"py3-none-macosx_{MACOS}_0_arm64"
+    # The newest version of glibc that the library asks for by name.
+    asked = re.findall(rb"GLIBC_2\.(\d+)", LIBRARY.read_bytes())
+    return f"py3-none-manylinux_2_{max(map(int, asked))}_x86_64"
+
+
 def _name_platform(wheel: Path) -> str:
-    named = wheel.with_name(wheel.name.replace("py3-none-any", TAG))
+    tag = _tag()
+    named = wheel.with_name(wheel.name.replace("py3-none-any", tag))
     with zipfile.ZipFile(wheel) as old, zipfile.ZipFile(named, "w") as new:
         info = next(n for n in old.namelist() if n.endswith(".dist-info/WHEEL"))
-        tagged = old.read(info).replace(b"py3-none-any", TAG.encode())
+        tagged = old.read(info).replace(b"py3-none-any", tag.encode())
         tagged = tagged.replace(b"Root-Is-Purelib: true", b"Root-Is-Purelib: false")
         for item in old.infolist():
             content = old.read(item)
