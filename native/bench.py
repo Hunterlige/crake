@@ -57,10 +57,10 @@ def describe() -> None:
 
     from crake import native
 
-    loops = native.library()
-    loaded = native.instructions(loops) if loops else "none, so both sides run PyTorch"
     print(f"CPU: {cpu()}, {os.cpu_count()} hardware threads, {platform.system()}")
-    print(f"Compiled loops: {loaded}")
+    if not (loops := native.library()):
+        sys.exit("The compiled loops can't run here, so there is nothing to compare.")
+    print(f"Compiled loops: {native.instructions(loops)}")
     print(f"PyTorch {torch.__version__}: {torch.backends.cpu.get_cpu_capability()}")
 
 
