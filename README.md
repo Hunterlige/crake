@@ -120,9 +120,7 @@ The chart at the top is newer than the table here. **The table's figures are fro
 
 Three runs do not settle differences of a few percent. Not measured: GPUs, x86 processors, larger tables, HTTP. [bench/](bench/README.md) has the method, its limits, and the command to repeat it.
 
-## Develop
-
-[CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the checks and a map of the code.
+## License
 
 Crake is under the [Apache License 2.0](LICENSE). Some files are adapted from other projects, which [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists with their licenses.
 
