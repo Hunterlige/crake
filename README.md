@@ -60,16 +60,16 @@ The server has no authentication, and listens on localhost only. Before others m
 
 ## Models
 
-| Model | Tasks | Labeled rows, at most | Features, at most | Extra | License of the weights |
-| --- | --- | ---: | ---: | --- | --- |
-| `kumo-tabular-small`, `-medium`, `-large` | classification, regression | 60,000 | 500 | none | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) |
-| `tabicl-v2` | classification, regression | 100,000 | 2,000 | none | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) |
-| `tabdpt-1.3` | classification, regression | 1,048,576 | 14,892 | none | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) |
-| `survivalpfn-v0.1` | survival | 50,000 | 1,000 | none | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) |
-| `causalpfn-v0` | treatment effect | 4,096 | 99 | none | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) |
-| `tabpfn-3.5` | classification, regression | 5,000 | set by its weights | `tabpfn` | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) |
+| Model | Predicts | Largest table | License of the weights | Extra install |
+| --- | --- | --- | --- | --- |
+| `kumo-tabular-small`<br>`kumo-tabular-medium`<br>`kumo-tabular-large` | classes, numbers | 60,000 rows × 500 features | [OpenMDW 1.1](https://huggingface.co/nvidia/Kumo-Tabular/blob/main/LICENSE) | |
+| `tabicl-v2` | classes, numbers | 100,000 rows × 2,000 features | [BSD 3-Clause](https://huggingface.co/jingang/TabICL) | |
+| `tabdpt-1.3` | classes, numbers | 1,048,576 rows × 14,892 features | [Apache 2.0](https://huggingface.co/Layer6/TabDPT) | |
+| `tabpfn-3.5` | classes, numbers | 5,000 rows, features set by its weights | [Non-commercial](https://huggingface.co/Prior-Labs/tabpfn_3_5/blob/main/LICENSE) | `pip install "crake[tabpfn]"` |
+| `survivalpfn-v0.1` | time until an event | 50,000 rows × 1,000 features | [Apache 2.0](https://huggingface.co/shi-ang/SurvivalPFN) | |
+| `causalpfn-v0` | effect of a treatment | 4,096 rows × 99 features | [Apache 2.0](https://huggingface.co/vdblm/causalpfn) | |
 
-These are the limits the server enforces. A table may need more memory than you have long before it reaches them.
+The server enforces these limits on labeled rows and features, but a table may need more memory than you have long before it reaches them.
 
 ## Learn more
 
