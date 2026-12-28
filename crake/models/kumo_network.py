@@ -24,6 +24,7 @@ from crake.models.blocks import (
     rename,
     turns,
 )
+from crake.weights import without_values
 
 REPO = "nvidia/Kumo-Tabular"
 REVISION = "3c3e10bbdb590ace29e7026847f92db3c603096d"  # v1.0.1
@@ -238,7 +239,7 @@ def load(size: str, task: Task) -> KumoNetwork:
     path = hf_hub_download(REPO, file, revision=REVISION)
     weights = rename(torch.load(path, map_location="cpu", weights_only=True), _NAMES)
     weights = {k: v for k, v in weights.items() if "_transform." not in k}
-    with torch.device("meta"):
+    with without_values():
         network = KumoNetwork(SIZES[size], CLASSES if classified else 0)
     network.load_state_dict(weights, assign=True)
     return network.eval()

@@ -23,6 +23,8 @@ from torch.nn import (
     Sequential,
 )
 
+from crake.weights import without_values
+
 REPO = "Layer6/TabDPT"
 REVISION = "a5ca6e01c0fa09ec68c73e958e5199d1932abb3a"
 WEIGHTS = "tabdpt1_3.safetensors"
@@ -117,7 +119,7 @@ def load() -> TabDPTNetwork:
     with safe_open(path, framework="pt") as f:
         config = json.loads(f.metadata()["cfg"])["model"]
         weights = {name: f.get_tensor(name) for name in f.keys()}  # noqa: SIM118 (not a dict)
-    with torch.device("meta"):
+    with without_values():
         network = TabDPTNetwork(config)
     network.load_state_dict(weights, assign=True)
     return network.eval()

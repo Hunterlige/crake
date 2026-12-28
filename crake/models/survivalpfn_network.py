@@ -12,6 +12,8 @@ from huggingface_hub import hf_hub_download
 from torch import Tensor
 from torch.nn import GELU, LayerNorm, Linear, Module, ModuleList, Parameter, Sequential
 
+from crake.weights import without_values
+
 
 class RMSNorm(Module):
     def __init__(self, width: int, eps: float) -> None:
@@ -69,7 +71,7 @@ def load(repo: str, file: str, revision: str, eps: float) -> Network:
         for name, weight in checkpoint["model_state_dict"].items()
         if name.startswith("model.")  # The others are the edges of the bins.
     }
-    with torch.device("meta"):
+    with without_values():
         network = Network(checkpoint["model_config"]["model"], eps)
     network.load_state_dict(weights, assign=True)
     return network.eval()

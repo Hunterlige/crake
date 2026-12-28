@@ -25,6 +25,7 @@ from crake.models.blocks import (
     rename,
     turns,
 )
+from crake.weights import without_values
 
 REPO = "jingang/TabICL"
 REVISION = "4dcd344ece2c00be9e831fdd35bed57b5ad83e19"
@@ -315,7 +316,7 @@ def load(task: Task) -> TabICLNetwork:
         for name in ("row_embedding.labels", "icl_block.labels"):
             bias = weights.pop(f"{name}.bias")
             weights[f"{name}.weight"] = weights[f"{name}.weight"].t() + bias
-    with torch.device("meta"):
+    with without_values():
         network = TabICLNetwork(CLASSES if classified else 0)
     network.load_state_dict(weights, assign=True)
     return network.eval()
