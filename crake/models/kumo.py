@@ -44,7 +44,7 @@ from crake.models.recipe import (
     Steps,
 )
 from crake.native import kumo
-from crake.tables import FeatureEncoder
+from crake.tables import FeatureEncoder, count_classes
 
 # Rows: the pretraining scope in sdm's `KumoTabular.metadata`. Features: what one
 # estimator reads at most, with the counts of categories.
@@ -56,6 +56,7 @@ _INFO = ModelInfo(
     max_context_rows=60_000,
     max_features=500,
 )
+_PREFIX = "kumo-tabular-"
 _UNCOUNTED_CATEGORIES = 50
 """A feature with more gets a column of how often the context has the row's category."""
 _WARPS = (None, Power, Robust, Rank)
@@ -126,6 +127,16 @@ class KumoBackend:
     @property
     def info(self) -> ModelInfo:
         return self._info
+
+    def least_nbytes(self, spec: ContextSpec) -> int:
+        """Without the columns' share, 0.5 MB each for the small network and 3 MB for the
+        others, since constant ones are dropped."""
+        passes = spec.num_estimators or self._info.default_num_estimators
+        if spec.task is Task.CLASSIFICATION:
+            classes = count_classes(spec.rows.column(spec.target))
+            passes *= _code_count(classes) if classes > CLASSES else 1
+        size = kumo_network.SIZES[self._info.id.removeprefix(_PREFIX)]
+        return passes * spec.rows.num_rows * size.row_nbytes
 
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> KumoContext:
@@ -263,15 +274,19 @@ def _signs(
     return torch.stack(drawn).mul_(-2).add_(1).to(torch.float32)
 
 
+def _code_count(classes: int) -> int:
+    return max(
+        math.ceil(classes / (CLASSES - 1)),  # Every class is singled out at least once.
+        4 * math.ceil(math.log(classes, CLASSES)),
+    )
+
+
 def _codes(classes: int, generator: torch.Generator) -> Tensor:
     """[codes, classes]: error-correcting output codes, by which the network tells more
     classes than it has outputs. Each code singles out some classes, and gives the last
     output to all others."""
     others = CLASSES - 1
-    count = max(
-        math.ceil(classes / others),  # Every class is singled out at least once.
-        4 * math.ceil(math.log(classes, CLASSES)),
-    )
+    count = _code_count(classes)
     # The best of some code books, unless comparing the classes would take too long.
     draws = 50 if classes <= 200 else 1
     books = torch.full((draws, count, classes), others)
@@ -298,7 +313,7 @@ def load(model_id: str, task: Task | None = None) -> KumoBackend:
     if task is not None and task not in _INFO.tasks:
         raise CrakeError(f"{model_id} does not do {task}")
     tasks = _INFO.tasks if task is None else frozenset({task})
-    size = model_id.removeprefix("kumo-tabular-")
+    size = model_id.removeprefix(_PREFIX)
     networks: dict[Task, _Network] = {}
     for each in sorted(tasks):
         network = kumo_network.load(size, each)

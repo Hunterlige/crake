@@ -48,6 +48,12 @@ class Size:
     """How many heads of the context's rows queries read."""
     heads: int = 4
 
+    @property
+    def row_nbytes(self) -> int:
+        """What a context keeps of each row, per pass: a key and a value in every layer."""
+        channels = self.stored_heads * self.row_width // self.row_heads
+        return 2 * 4 * self.row_layers * channels
+
 
 SIZES = {
     "small": Size(128, 4, 128, 512, 12, 8, 8),

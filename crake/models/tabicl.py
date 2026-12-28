@@ -71,6 +71,12 @@ class TabICLBackend:
     def info(self) -> ModelInfo:
         return _INFO
 
+    def least_nbytes(self, spec: ContextSpec) -> int:
+        """Without the columns' share, since constant ones are dropped, and with more classes
+        than outputs without what the tree holds below its root."""
+        estimators = spec.num_estimators or _INFO.default_num_estimators
+        return estimators * spec.rows.num_rows * tabicl_network.ROW_NBYTES
+
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> TabICLContext:
         encoder = FeatureEncoder.fit(spec)

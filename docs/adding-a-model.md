@@ -38,6 +38,8 @@ class FittedToy:
 
 A fitted context never changes and shares nothing with other contexts but the weights. `nbytes` is what the engine counts against its memory budget, so include everything except the weights. For tensors count `untyped_storage().nbytes()`: a small view can keep a large tensor alive.
 
+If you can tell a context's size from its table, also give the backend a `least_nbytes(spec)`. The engine then refuses a context that would not fit before it runs the fit, instead of after. Return a lower bound, since a number that is too high refuses contexts that would fit.
+
 ## 2. Write the backend
 
 `info` says what the model can do. The engine refuses requests outside it before they reach you, so set limits you can defend:

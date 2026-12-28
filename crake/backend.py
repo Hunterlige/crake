@@ -1,7 +1,7 @@
 """What a model provides to the engine. The engine owns threads, memory and batching."""
 
 from collections.abc import Callable
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 import pyarrow as pa
 
@@ -51,4 +51,17 @@ class Backend[F: Fitted](Protocol):
 
         Raises InvalidRequestError.
         """
+        ...
+
+
+@runtime_checkable
+class Foresees(Protocol):
+    """A backend that knows something of a context's size before it fits it. Others may leave
+    this out, and then the engine can refuse a context that is too large only after its fit.
+    """
+
+    def least_nbytes(self, spec: ContextSpec) -> int:
+        """At least so much will the context hold: a fit that would go beyond the memory for
+        contexts is refused for it, so it must never be more than `Fitted.nbytes`. It should
+        take no longer than some milliseconds."""
         ...

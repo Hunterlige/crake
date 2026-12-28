@@ -43,7 +43,7 @@ from crake.api import (
     TooLargeError,
     TreatmentEffectResult,
 )
-from crake.backend import Backend
+from crake.backend import Backend, Foresees
 
 DEFAULT_MAX_BYTES = 4 << 30
 
@@ -321,7 +321,9 @@ class LocalEngine:
             daemon=True,
         )
         self._restorer.start()
-        self._to_fit: SimpleQueue[tuple[_Entry, ContextSpec] | None] = SimpleQueue()
+        self._to_fit: SimpleQueue[tuple[_Entry, ContextSpec, int] | None] = (
+            SimpleQueue()
+        )
         self._fitter = threading.Thread(
             target=self._run_fits, name="crake-fitter", daemon=True
         )
@@ -727,11 +729,12 @@ class LocalEngine:
         spec, entry.spec = entry.spec, None
         assert spec is not None
         self._sweep()
-        if self._held_bytes() >= self._max_bytes:
+        room = self._max_bytes - self._held_bytes()
+        if room <= 0:
             self._fail(entry, _full())  # Its size is not known, but nothing would fit.
             return
         self._fitting = entry
-        self._to_fit.put((entry, spec))
+        self._to_fit.put((entry, spec, room))
 
     def _end_fit(self) -> None:
         with self._wake:
@@ -809,7 +812,7 @@ class LocalEngine:
             self._fit(*job)
             del job  # It would keep the last context until the next fit.
 
-    def _fit(self, entry: _Entry, spec: ContextSpec) -> None:
+    def _fit(self, entry: _Entry, spec: ContextSpec, room: int) -> None:
         def checkpoint() -> None:
             with self._wake:
                 if self._stopping or not entry.wanted:
@@ -821,8 +824,11 @@ class LocalEngine:
         self._take_free_threads()
         entry.fit_started = monotonic()
         try:
-            fitted = entry.backend.fit(spec, checkpoint)
-            outcome = fitted, fitted.nbytes
+            if refusal := self._foreseen(entry.backend, spec, room):
+                outcome = refusal, 0
+            else:
+                fitted = entry.backend.fit(spec, checkpoint)
+                outcome = fitted, fitted.nbytes
         except _Abandoned:
             outcome = _closing(), 0
         except BaseException as e:  # noqa: BLE001 (it goes to the caller)
@@ -832,6 +838,20 @@ class LocalEngine:
             self._outcome = outcome
             self._wake.notify()
         del outcome  # An error's traceback leads here, and would never be freed.
+
+    def _foreseen(
+        self, backend: Backend[Any], spec: ContextSpec, room: int
+    ) -> CrakeError | None:
+        """Why the context can't be stored after its fit, if that is certain before it."""
+        if not isinstance(backend, Foresees):
+            return None
+        nbytes = backend.least_nbytes(spec)
+        if nbytes > self._max_bytes:
+            return TooLargeError(
+                f"the fitted context would take at least {nbytes} bytes of at most "
+                f"{self._max_bytes}"
+            )
+        return _full() if nbytes > room else None
 
     def _take_free_threads(self) -> None:
         busy = self._predict_threads if monotonic() < self._predicts_until else 0

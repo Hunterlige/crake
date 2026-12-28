@@ -43,7 +43,7 @@ from crake.models import tabdpt_network
 from crake.models.tabdpt_network import Layer, TabDPTNetwork
 from crake.native import fit_units
 from crake.native import tabdpt as native
-from crake.tables import FeatureEncoder, classes_and_codes, floats
+from crake.tables import FeatureEncoder, classes_and_codes, count_classes, floats
 from crake.weights import store_by_column
 
 MODEL_ID = "tabdpt-1.3"
@@ -149,6 +149,14 @@ class TabDPTBackend:
     def info(self) -> ModelInfo:
         return self._info
 
+    def least_nbytes(self, spec: ContextSpec) -> int:
+        passes = spec.num_estimators or self._info.default_num_estimators
+        if spec.task is Task.CLASSIFICATION:
+            passes *= self._digits(count_classes(spec.rows.column(spec.target)))
+        numbers = 2 * sum(layer.heads * layer.channels for layer in self._layers)
+        rows = len(self._model.thinking_embed) + spec.rows.num_rows
+        return passes * rows * numbers * 4
+
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> TabDPTFitted:
         if not 0 <= spec.seed < 2**64:
@@ -225,6 +233,12 @@ class TabDPTBackend:
                     means=means.double().numpy(),
                 )
 
+    def _digits(self, classes: int) -> int:
+        digits = 1
+        while self._model.classes**digits < classes:
+            digits += 1
+        return digits
+
     def _class_labels(
         self, spec: ContextSpec, seeds: list[int]
     ) -> tuple[ClassLabels, list[Tensor]]:
@@ -232,9 +246,7 @@ class TabDPTBackend:
         count = len(classes)
         if count < 2:
             raise InvalidRequestError("the target needs at least two classes")
-        base, num_digits = self._model.classes, 1
-        while base**num_digits < count:
-            num_digits += 1
+        base, num_digits = self._model.classes, self._digits(count)
         # Upstream shuffles the classes only when it ensembles.
         shuffled = [
             _random_order(count, seed).argsort()

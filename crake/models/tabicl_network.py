@@ -38,6 +38,8 @@ _POINTS = 128
 _READOUTS = 4
 _LAYERS = 3
 _ROW_LAYERS = 12
+ROW_NBYTES = 2 * 4 * _ROW_LAYERS * _READOUTS * _WIDTH
+"""What a context keeps of each row, per estimator: a key and a value in every layer."""
 _SHIFTS = (1, 2, 4)
 """A token embeds the cells so many columns on, around the end of the row."""
 _ROWS_AT_ONCE = 1 << 16

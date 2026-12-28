@@ -64,6 +64,11 @@ def classes_and_codes(
     return tuple(str(v) for v in values.to_pylist()), codes.astype(np.int64)
 
 
+def count_classes(column: pa.ChunkedArray) -> int:
+    """How many `classes_and_codes` finds, without sorting them."""
+    return pc.count_distinct(plain(column), mode="only_valid").as_py()
+
+
 def _sorted_values(name: str, column: pa.ChunkedArray) -> pa.Array:
     values = pc.drop_null(pc.unique(column))
     if isinstance(values, pa.ChunkedArray):

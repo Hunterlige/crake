@@ -53,7 +53,7 @@ Fitted contexts share a budget, 4 GiB unless you change it. There are two kinds:
 
 If held contexts leave no room, a new fit gets an `OverloadedError` (HTTP 503). A held context is never dropped to make room for another caller.
 
-The budget covers fitted contexts only. The weights come on top, and so does what a fit or a predict needs while it runs. The HTTP server [limits requests](../API.md#limits) separately. A context's size is known only after its fit, so a fit that is too large is refused late.
+The budget covers fitted contexts only. The weights come on top, and so does what a fit or a predict needs while it runs. The HTTP server [limits requests](../API.md#limits) separately. For Kumo-Tabular, TabICL and TabDPT, the engine knows from the table's shape about how much its context will take, and refuses one that is too large before the fit. For the other models it knows only afterwards.
 
 A context grows with its rows and its estimators. The labeled rows themselves are not kept.
 

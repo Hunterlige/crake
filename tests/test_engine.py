@@ -11,6 +11,7 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pyarrow as pa
@@ -1243,6 +1244,49 @@ def test_a_fit_that_could_never_fit_evicts_nothing():
             await engine.fit(spec((5.0,)))
         await engine.predict(spec(), query(1.0), namespace="n")
         assert len(model.fits) == 2
+        await engine.close()
+
+    run(test())
+
+
+class ForeseeingModel(FakeModel):
+    def least_nbytes(self, spec):
+        return self.nbytes
+
+
+def test_a_context_that_will_not_fit_is_refused_before_its_fit():
+    async def test():
+        model = ForeseeingModel(nbytes=10)
+        engine = LocalEngine([model], max_bytes=25)
+        context = await engine.fit(spec())
+        await engine.predict(spec((9.0,)), query(1.0), namespace="n")
+        model.nbytes = 26
+        with pytest.raises(TooLargeError, match="26 bytes of at most 25"):
+            await engine.fit(spec((5.0,)))
+        model.nbytes = 16  # Too large only beside the open context.
+        with pytest.raises(OverloadedError):
+            await engine.fit(spec((5.0,)))
+        with pytest.raises(OverloadedError):
+            await engine.predict(spec((5.0,)), query(1.0), namespace="n")
+        assert len(model.fits) == 2
+        model.nbytes = 15  # What a one-shot left behind can go.
+        await engine.fit(spec((5.0,)))
+        assert answers(await context.predict(query(1.0))) == [7.0]
+        assert len(model.fits) == 3
+        await engine.close()
+
+    run(test())
+
+
+def test_an_error_while_foreseeing_reaches_the_caller():
+    async def test():
+        model = ForeseeingModel()
+        model.least_nbytes = Mock(side_effect=InvalidRequestError("no"))
+        engine = LocalEngine([model])
+        with pytest.raises(InvalidRequestError, match="no"):
+            await engine.fit(spec())
+        del model.least_nbytes
+        await engine.fit(spec())
         await engine.close()
 
     run(test())
