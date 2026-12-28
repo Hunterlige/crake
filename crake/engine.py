@@ -692,8 +692,13 @@ class LocalEngine:
         # best number, for 1 to 256 rows, and used fewer cores for few rows. Over HTTP,
         # where the size of a batch keeps changing, both TabDPT and Kumo answered more
         # requests with powers of two than with a thread for every row.
-        threads = max(2, 1 << (rows * estimators - 1).bit_length())
-        most = self._threads if self._fitting is None else self._threads // 2
+        #
+        # A single row gets a second thread, but not beside a fit: there Kumo, TabDPT and
+        # TabICL answered it sooner on average with one, most of all when requests came with
+        # pauses, though the slowest 1% sometimes took 1 to 2 ms longer.
+        fitting = self._fitting is not None
+        threads = max(1 if fitting else 2, 1 << (rows * estimators - 1).bit_length())
+        most = self._threads // 2 if fitting else self._threads
         self._predict_threads = max(1, min(threads, most))
         self._predicts_until = inf
         self._use_threads(self._predict_threads)

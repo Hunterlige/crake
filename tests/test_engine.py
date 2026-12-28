@@ -657,8 +657,8 @@ def test_a_fit_and_the_predicts_beside_it_share_the_threads(ten_threads, clock):
                 clock.now += 1
             step.open()
         await fit
-        assert predicting == [2, 5]
-        assert fitting == [10, 8, 5, 10]
+        assert predicting == [1, 5]
+        assert fitting == [10, 9, 5, 10]
         await engine.close()
 
     run(test())

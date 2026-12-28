@@ -26,7 +26,7 @@ callers ──► queries, by context ──► predict thread ──► model �
 callers ──► fits, by namespace ───► fit thread ──────► model ──► contexts
 ```
 
-At most one predict and one fit run at a time. Each call gets a number of CPU threads that suits its size. A predict beside a fit gets at most half of them.
+At most one predict and one fit run at a time. Each call gets a number of CPU threads that suits its size. A predict beside a fit gets at most half of them, and one for a single row with one estimator.
 
 ### Merging
 
