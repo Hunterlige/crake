@@ -142,6 +142,8 @@ _DTYPES: dict[str, pa.DataType] = {
 }
 # Columns of these types may be present, but models do not read them.
 _OTHER_DTYPES = {"timestamp[us]", "stringlist"}
+# The most digits of Arrow's decimals, by their width in bits.
+_MAX_DECIMAL_DIGITS = {32: 9, 64: 18, 128: 38, 256: 76}
 _STYPES = {
     "numerical": ColumnType.NUMERICAL,
     "categorical": ColumnType.CATEGORICAL,
@@ -540,6 +542,13 @@ def _columns_of_arrow(
                 where,
                 f"Arrow columns of type {field.type} are not supported",
             )
+        if not _has_usable_scale(field.type):
+            raise _unreadable(
+                field.name,
+                types[field.name],
+                where,
+                f"the scale of {field.type} is out of range",
+            )
     _check_buffers(table, types, where, body.max_table_bytes)
     try:
         # Arrow trusts offsets and indices, so bad ones would read outside the buffers.
@@ -564,6 +573,16 @@ def _is_readable(kind: pa.DataType) -> bool:
         or pa.types.is_timestamp(kind)
         or pa.types.is_null(kind)
     )
+
+
+def _has_usable_scale(kind: pa.DataType) -> bool:
+    """Arrow looks up a power of ten by a decimal's scale without checking it, so another
+    scale gives a wrong number or kills the process."""
+    if pa.types.is_dictionary(kind):
+        kind = kind.value_type
+    if not pa.types.is_decimal(kind):
+        return True
+    return abs(kind.scale) <= _MAX_DECIMAL_DIGITS[kind.bit_width]
 
 
 def _is_text(kind: pa.DataType) -> bool:

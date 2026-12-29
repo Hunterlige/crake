@@ -484,6 +484,21 @@ def test_types_that_arrow_reads_unsafely_are_refused():
         assert str(column.type) in detail
 
 
+@pytest.mark.parametrize("scale", [-1_000_000_000, -39, 39, 1_000_000_000])
+@pytest.mark.parametrize("encoded", [False, True])
+def test_decimals_of_an_impossible_scale_are_refused(scale, encoded):
+    # Valid Arrow, but casting the largest of these to an integer kills the process.
+    plain = pa.array([1, 2], pa.decimal128(38, 0))
+    kind = pa.decimal128(38, scale)
+    age = pa.Array.from_buffers(kind, 2, plain.buffers())
+    age.validate(full=True)
+    if encoded:
+        age = pa.DictionaryArray.from_arrays(pa.array([0, 1]), age)
+    rows = pa.table({"customer": [1, 2], "age": age, "plan": ["a", "b"]})
+    detail = check_problem(post_query(ipc(rows)), 422, "INVALID_REQUEST")
+    assert "scale" in detail
+
+
 def test_arrow_columns_that_are_not_read_may_have_any_type():
     lists = pa.array([["a"], None])
     payload = changed(
