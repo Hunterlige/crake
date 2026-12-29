@@ -21,7 +21,8 @@ use crate::kumo_recipe::Column;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
 use crate::team::{
-    Crew, Scratch, Shared, most_teams, share, share_queries_of, teams_with_crews, with_crew,
+    Crew, Scratch, Shared, clear_pages, most_teams, share, share_queries_of, teams_with_crews,
+    with_crew,
 };
 use std::f32::consts::LOG2_E;
 use std::sync::Mutex;
@@ -734,62 +735,6 @@ pub unsafe extern "C" fn kumo_predict_rows(
     );
     *ENDED.lock().unwrap() = Some(Instant::now());
 }
-
-/// Has the system clear the pages of buffers that all threads are about to write to, each
-/// thread its own. Keys lie by channel, so that the threads write to the same pages, and all
-/// of them would clear every new page: a tenth of a fit of 1,000 rows. Pages that are there
-/// already keep what they hold.
-#[cfg(target_arch = "x86_64")]
-unsafe fn clear_pages(threads: usize, buffers: [*const f32; 2], floats: usize) {
-    unsafe extern "C" {
-        fn madvise(at: *mut std::ffi::c_void, bytes: usize, advice: i32) -> i32;
-    }
-    const MADV_HUGEPAGE: i32 = 14;
-    const MADV_POPULATE_WRITE: i32 = 23;
-    const PAGE: usize = 1 << 12;
-    const PART: usize = 1 << 21;
-    // A unit of a fit must stay short, also where it clears the pages of a whole layer: 32 MiB take
-    // a thread 11 ms.
-    if 2 * 4 * floats > threads * (32 << 20) {
-        return;
-    }
-    let shared = Shared::new(buffers);
-    let ends = |at: *const f32| {
-        let (from, to) = (at.addr(), at.addr() + 4 * floats);
-        (from.next_multiple_of(PAGE), to / PAGE * PAGE)
-    };
-    // Older kernels refuse, and then the pages are cleared as they are written to.
-    let advise = |at: *const f32, from: usize, to: usize, advice| {
-        if from < to {
-            let at = at.wrapping_byte_add(from - at.addr());
-            unsafe { madvise(at.cast_mut().cast(), to - from, advice) };
-        }
-    };
-    for at in buffers {
-        let (from, to) = ends(at);
-        advise(
-            at,
-            from.next_multiple_of(PART),
-            to / PART * PART,
-            MADV_HUGEPAGE,
-        );
-    }
-    // Parts end where large pages do, so that no two threads clear the same one.
-    let parts = (4 * floats).div_ceil(PART) + 1;
-    share(threads, 2 * parts, 0, |j, _| {
-        let at = shared.get()[j / parts];
-        let (from, to) = ends(at);
-        let part = (from / PART + j % parts) * PART;
-        advise(
-            at,
-            part.max(from),
-            (part + PART).min(to),
-            MADV_POPULATE_WRITE,
-        );
-    });
-}
-#[cfg(target_arch = "aarch64")]
-unsafe fn clear_pages(_: usize, _: [*const f32; 2], _: usize) {}
 
 /// Brings the context rows `first..first + rows` to column layer `layer`. After the last layer
 /// it stores the rows' input of the blocks that read rows. The cache has one pass.

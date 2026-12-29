@@ -203,8 +203,9 @@ class TabDPTBackend:
             target = torch.cat(targets)
             for i in range(len(self._layers)):
                 labels_in_layer = self._encode_labels(i, target)
-                for unit in self._loops.fit_units(cache):
-                    self._loops.fit(i, unit, x, labels_in_layer, cache)
+                block = self._loops.fit_block(cache)
+                for unit in self._loops.fit_units(cache, block):
+                    self._loops.fit(i, block, unit, x, labels_in_layer, cache)
                     checkpoint()
         else:
             for i, (one, target) in enumerate(

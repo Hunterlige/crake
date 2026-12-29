@@ -24,6 +24,7 @@ _CELLS_AT_ONCE = 1 << 19
 """How many cells of several estimators a fit holds at once, at 512 bytes each."""
 _CELLS_PER_JOB = 1024
 _ROWS_PER_JOB = 64
+"""A fit's jobs have more rows only where a thread's part of a unit has room for them."""
 
 
 class _Net(ctypes.Structure):
@@ -118,6 +119,8 @@ class TabICLLoops:
         self._points = loops.tabicl_fit_points
         self._rows = loops.tabicl_fit_rows
         self._predict = loops.tabicl_predict_rows
+        self._block = loops.tabicl_fit_block
+        self._block.restype = ctypes.c_size_t
         for function in (self._cells, self._points, self._rows, self._predict):
             function.restype = None
         embedding, context = network.row_embedding, network.icl_block
@@ -202,6 +205,9 @@ class TabICLLoops:
 
         y = y.float().contiguous()
         at_once = min(passes, max(1, _CELLS_AT_ONCE // (rows * columns)))
+        # A long context's jobs stay short, since a predict may wait for one.
+        most = max(_ROWS_PER_JOB, _PAIRS_PER_THREAD // rows)
+        row_block = self._fit_block(at_once, rows, most)
         cells = torch.empty(at_once, rows, columns, d)
         states = torch.empty(at_once, rows, wide)
         fit = _Fit(
@@ -210,8 +216,8 @@ class TabICLLoops:
             row_labels=self._row_labels,
             cells=cells.data_ptr(),
             states=states.data_ptr(),
-            cell_rows=min(_ROWS_PER_JOB, max(1, _CELLS_PER_JOB // columns)),
-            rows=_ROWS_PER_JOB,
+            cell_rows=self._fit_block(at_once, rows, max(1, _CELLS_PER_JOB // columns)),
+            rows=row_block,
         )
 
         def share(run: Any, layer: int, jobs: int, pairs: int) -> None:
@@ -239,10 +245,15 @@ class TabICLLoops:
             # The row blocks take at most as long as all column blocks.
             cell_pairs *= 1 + net.column_layers
             share(self._cells, net.column_layers, cell_jobs, cell_pairs)
-            jobs = some * -(-rows // _ROWS_PER_JOB)
+            jobs = some * -(-rows // row_block)
             for layer in range(1, net.layers):
-                share(self._rows, layer, jobs, _ROWS_PER_JOB * rows)
+                share(self._rows, layer, jobs, row_block * rows)
         return context
+
+    def _fit_block(self, passes: int, rows: int, most: int) -> int:
+        """Rows per job of a fit's step, `most` at most."""
+        numbers = (torch.get_num_threads(), passes, rows, most)
+        return int(self._block(*map(ctypes.c_size_t, numbers)))
 
     def predict(self, context: Context, x: Tensor) -> Tensor:
         """The network's outputs [passes, rows, outputs] for prepared rows x [passes, rows,

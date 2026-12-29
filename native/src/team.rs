@@ -260,6 +260,63 @@ fn look(ready: impl Fn() -> bool) -> bool {
     ready()
 }
 
+/// Has the system clear the pages of buffers that all threads are about to write to, each
+/// thread its own. Keys lie by channel, so that the threads write to the same pages, and all
+/// of them would clear every new page: a tenth of a fit of 1,000 rows, and with 32 threads a
+/// third of TabDPT's. Pages that are there already keep what they hold.
+/// SurvivalPFN's keys are too small for it: its fit of 1,000 rows took a third longer.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn clear_pages(threads: usize, buffers: [*const f32; 2], floats: usize) {
+    unsafe extern "C" {
+        fn madvise(at: *mut std::ffi::c_void, bytes: usize, advice: i32) -> i32;
+    }
+    const MADV_HUGEPAGE: i32 = 14;
+    const MADV_POPULATE_WRITE: i32 = 23;
+    const PAGE: usize = 1 << 12;
+    const PART: usize = 1 << 21;
+    // A unit of a fit must stay short, also where it clears the pages of a whole layer: 32 MiB take
+    // a thread 11 ms.
+    if 2 * 4 * floats > threads * (32 << 20) {
+        return;
+    }
+    let shared = Shared::new(buffers);
+    let ends = |at: *const f32| {
+        let (from, to) = (at.addr(), at.addr() + 4 * floats);
+        (from.next_multiple_of(PAGE), to / PAGE * PAGE)
+    };
+    // Older kernels refuse, and then the pages are cleared as they are written to.
+    let advise = |at: *const f32, from: usize, to: usize, advice| {
+        if from < to {
+            let at = at.wrapping_byte_add(from - at.addr());
+            unsafe { madvise(at.cast_mut().cast(), to - from, advice) };
+        }
+    };
+    for at in buffers {
+        let (from, to) = ends(at);
+        advise(
+            at,
+            from.next_multiple_of(PART),
+            to / PART * PART,
+            MADV_HUGEPAGE,
+        );
+    }
+    // Parts end where large pages do, so that no two threads clear the same one.
+    let parts = (4 * floats).div_ceil(PART) + 1;
+    share(threads, 2 * parts, 0, |j, _| {
+        let at = shared.get()[j / parts];
+        let (from, to) = ends(at);
+        let part = (from / PART + j % parts) * PART;
+        advise(
+            at,
+            part.max(from),
+            (part + PART).min(to),
+            MADV_POPULATE_WRITE,
+        );
+    });
+}
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn clear_pages(_: usize, _: [*const f32; 2], _: usize) {}
+
 /// Fewer query rows than this per thread cost more to share than they save: BLAS copies the
 /// weights for every block of rows.
 const MIN_ROWS: usize = 16;
@@ -352,9 +409,15 @@ fn block_of_rows(teams: usize, passes: usize, rows: usize) -> usize {
 /// rows and the others 36, and all of them waited for a tenth block of 1,200 rows.
 #[cfg(target_arch = "x86_64")]
 fn block_of_rows(teams: usize, passes: usize, rows: usize) -> usize {
+    even_block(teams, passes, rows, MAX_ROWS)
+}
+
+/// `block_of_rows`, with up to `most` rows.
+#[cfg(target_arch = "x86_64")]
+fn even_block(teams: usize, passes: usize, rows: usize, most: usize) -> usize {
     /// Reading the keys and weights takes a block about as long as so many rows do.
     const READING: usize = 24;
-    let fewest = rows.div_ceil(MAX_ROWS);
+    let fewest = rows.div_ceil(most);
     // One of these gives every thread as many blocks as the others.
     (fewest..fewest + teams)
         .map(|blocks| rows.div_ceil(blocks))
@@ -363,6 +426,13 @@ fn block_of_rows(teams: usize, passes: usize, rows: usize) -> usize {
             blocks.div_ceil(teams) * (block + READING)
         })
         .unwrap()
+}
+
+/// Rows per job of a fit's step that takes rows through a whole layer, `most` at most. As even
+/// as those of a predict: 1,064 rows in jobs of 32 had 32 threads wait for two more jobs.
+#[cfg(target_arch = "x86_64")]
+pub fn fit_block(threads: usize, passes: usize, rows: usize, most: usize) -> usize {
+    even_block(threads.max(1), passes, rows, most.min(MAX_ROWS))
 }
 
 /// Some rows of one pass.
@@ -530,6 +600,20 @@ mod tests {
         ] {
             let got = teams_with_crews(threads, 8, passes, rows);
             assert_eq!(got, teams, "{threads} threads, {passes} x {rows} rows");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn threads_get_even_jobs_of_a_fit() {
+        for (threads, passes, rows, most, block) in [
+            (32, 1, 1064, MAX_ROWS, 34),
+            (8, 1, 1000, MAX_ROWS, 125),
+            (8, 1, 1000, 73, 63),
+            (8, 8, 1000, MAX_ROWS, 125),
+            (8, 1, 1, MAX_ROWS, 1),
+        ] {
+            assert_eq!(fit_block(threads, passes, rows, most), block);
         }
     }
 

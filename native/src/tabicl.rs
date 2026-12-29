@@ -23,7 +23,7 @@ use crate::blas::multiply;
 use crate::kernels::softmax_row;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::team::{Crew, Scratch, Shared, share, with_crew};
+use crate::team::{Crew, Scratch, Shared, clear_pages, share, with_crew};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::f32::consts::LOG2_E;
@@ -739,6 +739,20 @@ pub unsafe extern "C" fn tabicl_predict_rows(
     });
 }
 
+/// Rows per job of a fit's step on so many passes, `most` at most.
+#[unsafe(no_mangle)]
+pub extern "C" fn tabicl_fit_block(
+    #[cfg_attr(target_arch = "aarch64", expect(unused))] threads: usize,
+    #[cfg_attr(target_arch = "aarch64", expect(unused))] passes: usize,
+    #[cfg_attr(target_arch = "aarch64", expect(unused))] rows: usize,
+    most: usize,
+) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    return most.min(64);
+    #[cfg(target_arch = "x86_64")]
+    crate::team::fit_block(threads, passes, rows, most)
+}
+
 /// Jobs `first..first + jobs` of one step of the cells of every pass: `fit.cell_rows` rows
 /// each. Step 0 embeds them, and step i takes them through column block i - 1. The last one
 /// then makes them rows, whose keys and values it stores for layer 0.
@@ -760,6 +774,9 @@ pub unsafe extern "C" fn tabicl_fit_cells(
         .column_scratch(most, columns)
         .max(net.row_scratch(most, columns))
         .max(block.scratch(most, 0));
+    if step == net.column_layers && first == 0 {
+        fit.clear_pages(cache, 0, threads.min(jobs));
+    }
     let shared = Shared::new((net, cache, fit));
     share(threads, jobs, scratch, |job, scratch| {
         let (net, cache, fit) = shared.get();
@@ -866,6 +883,9 @@ pub unsafe extern "C" fn tabicl_fit_rows(
     assert!((1..net.layers).contains(&layer));
     let (block, most) = (cache.block(0), fit.rows.min(cache.rows));
     let scratch = 2 * most * block.width + block.scratch(most, cache.rows);
+    if first == 0 {
+        fit.clear_pages(cache, layer, threads.min(jobs));
+    }
     let shared = Shared::new((cache, fit));
     share(threads, jobs, scratch, |job, scratch| {
         let (cache, fit) = shared.get();
@@ -882,6 +902,16 @@ pub unsafe extern "C" fn tabicl_fit_rows(
 }
 
 impl Fit {
+    /// For the first job that stores the keys and values of `layer`.
+    unsafe fn clear_pages(&self, cache: &Cache, layer: usize, threads: usize) {
+        let (to, width) = (
+            cache.context(layer, self.first_pass),
+            cache.block(layer).width,
+        );
+        let floats = self.passes * cache.rows * width;
+        clear_pages(threads, [to.keys, to.values], floats);
+    }
+
     /// The pass, first row and number of rows of a job of `each` rows.
     fn part(&self, job: usize, each: usize, rows: usize) -> (usize, usize, usize) {
         let blocks = rows.div_ceil(each);

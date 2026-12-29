@@ -6,11 +6,8 @@
 //! Rust; see THIRD_PARTY_NOTICES.md.
 
 use crate::ops::*;
-use crate::tabdpt::{attend_shared, crew_size, linear_shared, share_rows};
+use crate::tabdpt::{attend_shared, crew_size, fit_rows, linear_shared, share_rows};
 use crate::team::{Crew, Scratch, Shared, share, with_crew};
-
-/// Rows per job of a fit, as for TabDPT.
-const FIT_ROWS: usize = 32;
 
 #[repr(C)]
 pub struct Layer {
@@ -192,11 +189,12 @@ pub unsafe extern "C" fn survivalpfn_fit_rows(
     threads: usize,
 ) {
     let shared = Shared::new((net, cache, x));
-    let jobs = rows.div_ceil(FIT_ROWS);
-    share(threads, jobs, net.scratch(FIT_ROWS, cache), |j, scratch| {
+    let block = fit_rows(threads, 1, rows, MAX_ROWS);
+    let jobs = rows.div_ceil(block);
+    share(threads, jobs, net.scratch(block, cache), |j, scratch| {
         let (net, cache, x) = shared.get();
-        let n = FIT_ROWS.min(rows - j * FIT_ROWS);
-        let first = first + j * FIT_ROWS;
+        let n = block.min(rows - j * block);
+        let first = first + j * block;
         let x = x.add(first * net.width);
         if let Some(before) = layer.checked_sub(1) {
             let context = net.context(cache, before);

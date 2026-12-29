@@ -6,12 +6,10 @@
 use crate::blas::{Matrix, multiply};
 use crate::cpu::FEW_ROWS_THREADS;
 use crate::ops::*;
-use crate::team::{Crew, Queries, Scratch, Shared, share, share_queries, with_crew};
+use crate::team::{Crew, Queries, Scratch, Shared, clear_pages, share, share_queries, with_crew};
 
 const NORM_EPS: f32 = 1e-5;
 const HEAD_NORM_EPS: f32 = 1e-8;
-/// Rows per job of a fit, as in Python. More leave threads waiting for the last one of a layer.
-const FIT_ROWS: usize = 32;
 /// Up to this many query rows, all threads take them through the network together on x86. With
 /// 1,000 context rows and 8 threads, 100 rows took half as long as with `share_queries`.
 const FEW: usize = 100;
@@ -86,6 +84,17 @@ pub fn share_rows(
         threads,
     };
     share(1, 1, scratch(rows), |_, scratch| job(all, scratch));
+}
+
+/// Rows per job of a fit, `most` at most. On Apple silicon, more left threads waiting for a
+/// layer's last one.
+#[cfg(target_arch = "aarch64")]
+pub fn fit_rows(_threads: usize, _passes: usize, _rows: usize, most: usize) -> usize {
+    most.min(32)
+}
+#[cfg(target_arch = "x86_64")]
+pub fn fit_rows(threads: usize, passes: usize, rows: usize, most: usize) -> usize {
+    crate::team::fit_block(threads, passes, rows, most)
 }
 
 /// `linear` in a few jobs, each of which writes some of the outputs.
@@ -269,30 +278,47 @@ pub unsafe extern "C" fn tabdpt_predict_rows(
     });
 }
 
+/// `fit_rows` for the jobs of `tabdpt_fit_rows`.
+#[unsafe(no_mangle)]
+pub extern "C" fn tabdpt_fit_block(
+    threads: usize,
+    passes: usize,
+    rows: usize,
+    most: usize,
+) -> usize {
+    fit_rows(threads, passes, rows, most)
+}
+
 /// One unit of a fit: brings some context rows to layer `layer`, whose keys and values it
 /// stores. x [cache.passes, cache.rows, width] holds all rows' states, and `labels`
 /// [cache.passes, cache.rows, label width] their encoded labels for this layer.
 ///
-/// A job has `FIT_ROWS` rows of a pass, or its last ones, and this runs `first..first + jobs`
+/// A job has `block` rows of a pass, or its last ones, and this runs `first..first + jobs`
 /// of all passes' jobs. Rows read the layer before, so all of them must have reached it.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tabdpt_fit_rows(
     net: &Net,
     cache: &Cache,
     layer: usize,
+    block: usize,
     first: usize,
     jobs: usize,
     x: *mut f32,
     labels: *const f32,
     threads: usize,
 ) {
+    if first == 0 {
+        let to = net.context(cache, layer, 0);
+        let floats = cache.passes * cache.rows * net.width;
+        clear_pages(threads, [to.keys, to.values], floats);
+    }
     let shared = Shared::new((net, cache, x, labels));
-    share(threads, jobs, net.scratch(FIT_ROWS, cache), |j, scratch| {
+    share(threads, jobs, net.scratch(block, cache), |j, scratch| {
         let (net, cache, x, labels) = shared.get();
-        let jobs_per_pass = cache.rows.div_ceil(FIT_ROWS);
+        let jobs_per_pass = cache.rows.div_ceil(block);
         let pass = (first + j) / jobs_per_pass;
-        let first = (first + j) % jobs_per_pass * FIT_ROWS;
-        let n = FIT_ROWS.min(cache.rows - first);
+        let first = (first + j) % jobs_per_pass * block;
+        let n = block.min(cache.rows - first);
         let x = x.add((pass * cache.rows + first) * net.width);
         if let Some(before) = layer.checked_sub(1) {
             let context = net.context(cache, before, pass);

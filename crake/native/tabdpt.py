@@ -9,11 +9,11 @@ from torch import Tensor
 from crake.models.tabdpt_network import Layer
 from crake.native import by_input, library, pointer, pointers, units, unsupported
 
-_FIT_ROWS = 32
-"""Context rows per job of a fit, as in Rust."""
+_ROWS_PER_JOB = 32
+"""A fit's jobs have more only where a thread's part of a unit has room for them."""
 _PAIRS_PER_THREAD = 1 << 21
 """Pairs of a row and a row it reads, per thread and unit of a fit: 10 to 20 ms."""
-_JOBS_PER_THREAD = 16
+_ROWS_PER_THREAD = 512
 """The most per unit: with few rows to read, the rest of a job takes most of its time."""
 
 
@@ -67,6 +67,8 @@ class TabDPTLoops:
         self._predict = loops.tabdpt_predict_rows
         self._fit = loops.tabdpt_fit_rows
         self._predict.restype = self._fit.restype = None
+        self._block = loops.tabdpt_fit_block
+        self._block.restype = ctypes.c_size_t
         first = layers[0]
         self._width, self._heads = first.width, first.heads
         ff = first.ff.down.in_features
@@ -133,15 +135,28 @@ class TabDPTLoops:
             ctypes.c_size_t(torch.get_num_threads()),
         )
 
-    def fit_units(self, cache: Cache) -> Iterator[range]:
+    def fit_block(self, cache: Cache) -> int:
+        """Context rows per job of `fit`, so that all threads are done at about the same
+        time."""
+        # A long context's jobs stay short, since a predict may wait for one.
+        most = max(_ROWS_PER_JOB, _PAIRS_PER_THREAD // cache.rows)
+        numbers = (torch.get_num_threads(), cache.passes, cache.rows, most)
+        return int(self._block(*map(ctypes.c_size_t, numbers)))
+
+    def fit_units(self, cache: Cache, block: int) -> Iterator[range]:
         """Splits a layer's jobs into parts for `fit`. Those of all passes are shared
         together, since a pass alone can have fewer jobs than there are threads."""
-        pairs = _FIT_ROWS * cache.rows
-        most = min(_JOBS_PER_THREAD, _PAIRS_PER_THREAD // pairs)
-        return units(_jobs(cache), most)
+        most = min(_ROWS_PER_THREAD, _PAIRS_PER_THREAD // cache.rows)
+        return units(_jobs(cache, block), most // block)
 
     def fit(
-        self, layer: int, jobs: range, x: Tensor, labels: Tensor, cache: Cache
+        self,
+        layer: int,
+        block: int,
+        jobs: range,
+        x: Tensor,
+        labels: Tensor,
+        cache: Cache,
     ) -> None:
         """Bring some rows to `layer`, and store their keys and values.
 
@@ -149,14 +164,18 @@ class TabDPTLoops:
         must have reached the layer before, whose keys and values these read. `labels`
         [passes, context rows, label width] are the encoded labels for this layer.
         """
-        if not (0 <= jobs.start <= jobs.stop <= _jobs(cache) and jobs.step == 1):
-            raise ValueError(f"{jobs} of {_jobs(cache)} jobs")
+        if block < 1:
+            raise ValueError(f"jobs of {block} rows")
+        count = _jobs(cache, block)
+        if not (0 <= jobs.start <= jobs.stop <= count and jobs.step == 1):
+            raise ValueError(f"{jobs} of {count} jobs")
         if not 0 <= layer < self._net.depth:
             raise ValueError(f"layer {layer} of {self._net.depth}")
         self._fit(
             ctypes.byref(self._net),
             ctypes.byref(cache),
             ctypes.c_size_t(layer),
+            ctypes.c_size_t(block),
             ctypes.c_size_t(jobs.start),
             ctypes.c_size_t(len(jobs)),
             ctypes.c_void_p(pointer(x, cache.passes, cache.rows, self._width)),
@@ -165,8 +184,8 @@ class TabDPTLoops:
         )
 
 
-def _jobs(cache: Cache) -> int:
-    return cache.passes * -(-cache.rows // _FIT_ROWS)
+def _jobs(cache: Cache, block: int) -> int:
+    return cache.passes * -(-cache.rows // block)
 
 
 def load(layers: Sequence[Layer]) -> TabDPTLoops | None:

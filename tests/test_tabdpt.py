@@ -255,11 +255,11 @@ def test_long_contexts_do_not_lengthen_the_work_between_checkpoints(
     if loops:
         fit = loops.fit
 
-        def counted_fit(layer, jobs, x, *args):
+        def counted_fit(layer, block, jobs, x, *args):
             nonlocal work
             # The first layer's rows have no layer before to read.
-            work += 8 * 32 * len(jobs) * x.shape[1] if layer else 0
-            fit(layer, jobs, x, *args)
+            work += 8 * block * len(jobs) * x.shape[1] if layer else 0
+            fit(layer, block, jobs, x, *args)
 
         monkeypatch.setattr(loops, "fit", counted_fit)
 
