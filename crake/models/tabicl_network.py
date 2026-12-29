@@ -1,10 +1,9 @@
-"""TabICLv2's network on PyTorch. `crake.native.tabicl` has it compiled, for as many classes
-as it has outputs."""
+"""TabICLv2's network on PyTorch. `crake.native.tabicl` has it compiled."""
 
 # Adapted from structured-data-models (Apache-2.0) and TabICL (BSD-3-Clause) and rewritten; see THIRD_PARTY_NOTICES.md.
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -73,12 +72,13 @@ _NAMES = (
 
 
 @dataclass(frozen=True, eq=False)
-class Node:
+class Node[Rows]:
     """A choice between groups of classes, or between the classes of a group."""
 
     classes: int
-    rows: list[Stored] = field(default_factory=list)
-    children: list["Node"] = field(default_factory=list)
+    rows: Rows | None
+    """What queries read of the node's own rows. None for a group's only class."""
+    children: list["Node[Rows]"] = field(default_factory=list)
 
 
 @dataclass(frozen=True, eq=False)
@@ -86,7 +86,7 @@ class Cache:
     """What queries read, of one estimator or, with one more dimension, of several."""
 
     columns: list[Stored]
-    tree: Node
+    tree: Node[list[Stored]]
 
 
 class RowEmbedding(Module):
@@ -122,10 +122,10 @@ class RowEmbedding(Module):
         are a context's, whose keys and values are added to `stored`."""
         columns = x.shape[-1]
         # Each digit of a class is embedded on its own, and their cells are averaged.
-        bases = _bases(classes)
-        digits = (len(bases),) if len(bases) > 1 else ()
+        count = len(_bases(classes))
+        digits = (count,) if count > 1 else ()
         if labels is not None and digits:
-            labels = _digits(labels, bases)
+            labels = by_digit(labels, classes)
 
         group = (torch.arange(columns)[:, None] + torch.tensor(_SHIFTS)) % columns
         cells = x[..., group].transpose(-3, -2)
@@ -188,65 +188,26 @@ class RowReading(Module):
 
     def fit(
         self, x: Tensor, labels: Tensor, classes: int, checkpoint: Checkpoint
-    ) -> Node:
-        """A tree for more classes than there are outputs: each of its nodes reads the rows
-        of its own classes. Labels are 0 to `classes`, which is 0 for numbers."""
-        node = Node(classes)
-        if classes <= CLASSES:
-            self._store(x, labels, node, checkpoint)
-            return node
-        sizes = _groups(classes)
-        group = torch.arange(len(sizes)).repeat_interleave(torch.tensor(sizes))[labels]
-        self._store(x, group, node, checkpoint)
-        first = 0
-        for i, size in enumerate(sizes):
-            own = group == i
-            child = (
-                Node(size)
-                if size == 1
-                else self.fit(x[own], labels[own] - first, size, checkpoint)
-            )
-            node.children.append(child)
-            first += size
-        return node
+    ) -> Node[list[Stored]]:
+        return grow(x, labels, classes, partial(self._store, checkpoint))
 
-    def _store(
-        self, x: Tensor, labels: Tensor, node: Node, checkpoint: Checkpoint
-    ) -> None:
+    def _store(self, checkpoint: Checkpoint, x: Tensor, labels: Tensor) -> list[Stored]:
         x = x + embed_labels(self.labels, labels)
+        rows = []
         for i, layer in enumerate(self.layers):
             assert isinstance(layer, Block)
-            node.rows.append(layer.store(x))
+            rows.append(layer.store(x))
             if i < len(self.layers) - 1:
-                layer(x, node.rows[-1], checkpoint, out=x)
+                layer(x, rows[-1], checkpoint, out=x)
+        return rows
 
-    def forward(self, x: Tensor, node: Node) -> Tensor:
-        """The outputs, or with a tree the logarithm of each class' probability, times the
-        temperature that the recipe divides by."""
-        if not node.children:
-            return self._read(x, node)
-        return self._chances(x, node) * TEMPERATURE
+    def forward(self, x: Tensor, node: Node[list[Stored]]) -> Tensor:
+        return answers(node, partial(self._read, x))
 
-    def _read(self, x: Tensor, node: Node) -> Tensor:
-        for layer, stored in zip(self.layers, node.rows, strict=True):
+    def _read(self, x: Tensor, rows: list[Stored]) -> Tensor:
+        for layer, stored in zip(self.layers, rows, strict=True):
             x = layer(x, stored, _nothing)
         return self.head(self.norm(x))
-
-    def _chances(self, x: Tensor, node: Node) -> Tensor:
-        if not node.rows:  # The only class of its group.
-            return x.new_zeros(*x.shape[:-1], 1)
-        choices = len(node.children) or node.classes
-        out = self._read(x, node)[..., :choices]
-        out = (out / TEMPERATURE).log_softmax(dim=-1)
-        if not node.children:
-            return out
-        return torch.cat(
-            [
-                self._chances(x, child) + out[..., i : i + 1]
-                for i, child in enumerate(node.children)
-            ],
-            dim=-1,
-        )
 
 
 class TabICLNetwork(Module):
@@ -277,6 +238,52 @@ def _nothing() -> None:
     pass
 
 
+def grow[Rows](
+    x: Tensor, labels: Tensor, classes: int, store: Callable[[Tensor, Tensor], Rows]
+) -> Node[Rows]:
+    """A tree for more classes than there are outputs: each of its nodes stores the rows of
+    its own classes. Labels are 0 to `classes`, which is 0 for numbers."""
+    if classes <= CLASSES:
+        return Node(classes, store(x, labels))
+    sizes = _groups(classes)
+    group = torch.arange(len(sizes)).repeat_interleave(torch.tensor(sizes))[labels]
+    node = Node(classes, store(x, group))
+    first = 0
+    for i, size in enumerate(sizes):
+        own = group == i
+        node.children.append(
+            Node(size, None)
+            if size == 1
+            else grow(x[own], labels[own] - first, size, store)
+        )
+        first += size
+    return node
+
+
+def answers[Rows](node: Node[Rows], read: Callable[[Rows], Tensor]) -> Tensor:
+    """The outputs, or with a tree the logarithm of each class' probability, times the
+    temperature that the recipe divides by. `read` gives the outputs for a node's rows."""
+    if not node.children:
+        assert node.rows is not None
+        return read(node.rows)
+    return _chances(node, read) * TEMPERATURE
+
+
+def _chances[Rows](node: Node[Rows], read: Callable[[Rows], Tensor]) -> Tensor:
+    assert node.rows is not None
+    out = read(node.rows)[..., : len(node.children) or node.classes]
+    out = (out / TEMPERATURE).log_softmax(dim=-1)
+    if not node.children:
+        return out
+    chances = []
+    for i, child in enumerate(node.children):
+        chance = out[..., i : i + 1]
+        if child.rows is not None:
+            chance = _chances(child, read) + chance
+        chances.append(chance)
+    return torch.cat(chances, dim=-1)
+
+
 def _bases(classes: int) -> list[int]:
     """Of the digits that number so many classes, each below `CLASSES`."""
     if classes <= CLASSES:
@@ -291,10 +298,11 @@ def _bases(classes: int) -> list[int]:
     return bases
 
 
-def _digits(labels: Tensor, bases: Sequence[int]) -> Tensor:
-    """[digits, rows]"""
+def by_digit(labels: Tensor, classes: int) -> Tensor:
+    """[digits, ...]: labels as the cells embed them, of which there is one digit for up to
+    `CLASSES`."""
     digits = []
-    for base in reversed(bases):
+    for base in reversed(_bases(classes)):
         digits.append(labels % base)
         labels = labels // base
     return torch.stack(digits[::-1])

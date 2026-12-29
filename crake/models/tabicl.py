@@ -101,8 +101,8 @@ class TabICLBackend:
         steps = _recipe(encoder, matrix, estimators, generator)
         x = steps.inputs(matrix)
         loops, count = self._loops[spec.task], len(classes or ())
-        if loops is not None and count <= CLASSES and x.shape[-1]:
-            context = loops.fit(x, y, checkpoint)
+        if loops is not None and x.shape[-1]:
+            context = loops.fit(x, y, count, checkpoint)
         else:
             context = self._fit(spec.task, x, y, count, checkpoint)
         held = (encoder, steps, context, answer)
@@ -124,6 +124,7 @@ class TabICLBackend:
         rows: list[Stored] | None = None
         for i, one in enumerate(each):
             columns = stack(count, i, one.columns, columns)
+            assert one.tree.rows is not None
             rows = stack(count, i, one.tree.rows, rows)
         assert columns is not None and rows is not None
         return Cache(columns, Node(classes, rows))

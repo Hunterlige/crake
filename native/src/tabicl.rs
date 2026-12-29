@@ -13,9 +13,11 @@
 //!    context rows, then norm and head.
 //!
 //! With more than 10 classes the last blocks run once per node of a tree of classes, each
-//! with its own context rows. That runs on PyTorch.
+//! with its own context rows, and so with a `Cache` of its own. The cells go through the
+//! column blocks once per digit of the classes, and the row blocks take their average.
 //!
-//! A pass is an estimator: it has columns in an order of its own, and keys of its own.
+//! A pass is an estimator: it has columns in an order of its own, and keys of its own. For the
+//! column blocks it is an estimator's digit.
 
 use crate::blas::Matrix;
 #[cfg(target_arch = "x86_64")]
@@ -75,7 +77,8 @@ pub struct Net {
     outputs: usize,
 }
 
-/// What a context keeps.
+/// What a context keeps. That of a node of a tree has only what the last blocks read, and
+/// the one of the tree's cells has nothing for those.
 #[repr(C)]
 pub struct Cache {
     /// The blocks that read the context rows, scaled for their number.
@@ -110,10 +113,12 @@ pub struct Fit {
     row_labels: Labels,
     /// [passes, rows, columns, width]
     cells: *mut f32,
-    /// [passes, rows, readouts * width]
+    /// [passes / digits, rows, readouts * width]
     states: *mut f32,
     first_pass: usize,
     passes: usize,
+    /// Passes that make one row together, whose cells are averaged.
+    digits: usize,
     /// Rows per job, while they are cells and after.
     cell_rows: usize,
     rows: usize,
@@ -360,9 +365,15 @@ impl Net {
         let few = n.min(self.rows_at_once(cache.columns).max(passes));
         let cells = few * cache.columns * d
             + (self.column_scratch(few, cache.columns)).max(self.row_scratch(few, cache.columns));
+        n * w + cells.max(self.context_scratch(cache, passes, rows))
+    }
+
+    unsafe fn context_scratch(&self, cache: &Cache, passes: usize, rows: usize) -> usize {
+        let block = cache.block(0);
+        let (n, w) = (passes * rows, block.width);
         let layers =
             2 * n * w + block.scratch(n, 0) + attend_scratch(rows, block.sizes(cache.rows));
-        n * w + cells.max(layers).max(3 * n * w)
+        layers.max(3 * n * w)
     }
 
     /// Predicts rows x [rows, columns] of each pass, `x(pass)` and `out(pass)` being where
@@ -405,8 +416,22 @@ impl Net {
                 }
             }
         }
+        self.read_context(cache, passes, rows, states, out, threads, scratch);
+    }
 
-        let n = passes.len() * rows;
+    /// Takes states [passes, rows, width] through the last blocks, in place, and to the
+    /// outputs.
+    unsafe fn read_context(
+        &self,
+        cache: &Cache,
+        passes: &[usize],
+        rows: usize,
+        states: *mut f32,
+        out: impl Fn(usize) -> *mut f32,
+        threads: usize,
+        scratch: Scratch,
+    ) {
+        let (n, w) = (passes.len() * rows, cache.block(0).width);
         if cfg!(target_arch = "x86_64") && threads > 1 && passes.len() == 1 {
             // Every step's weights are megabytes that one thread waits for, not only the
             // context.
@@ -753,9 +778,105 @@ pub extern "C" fn tabicl_fit_block(
     crate::team::fit_block(threads, passes, rows, most)
 }
 
+/// Makes query rows x [passes / digits, rows, columns] states [passes / digits, rows, width],
+/// for the nodes of a tree. An estimator has a pass for every digit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tabicl_predict_states(
+    net: &Net,
+    cache: &Cache,
+    digits: usize,
+    rows: usize,
+    x: *const f32,
+    states: *mut f32,
+    threads: usize,
+) {
+    if rows == 0 {
+        return;
+    }
+    let (d, columns) = (net.width(), cache.columns);
+    let estimators = cache.passes / digits;
+    let most = (net.rows_at_once(columns) / digits).max(1);
+    let block = rows.div_ceil(threads.div_ceil(estimators)).min(most);
+    let blocks = rows.div_ceil(block);
+    let scratch = digits * block * columns * d
+        + (net.column_scratch(digits * block, columns)).max(net.row_scratch(block, columns));
+    let shared = Shared::new((net, cache, x, states));
+    share(threads, estimators * blocks, scratch, |job, mut scratch| {
+        let (net, cache, x, states) = shared.get();
+        let (estimator, first) = (job / blocks, job % blocks * block);
+        let n = block.min(rows - first);
+        let from = estimator * rows + first;
+        let size = n * columns * d;
+        let cells = scratch.take(digits * size);
+        for r in 0..n {
+            let x = x.add((from + r) * columns);
+            net.embed(x, columns, cells.add(r * columns * d));
+        }
+        for digit in 1..digits {
+            copy_nonoverlapping(cells, cells.add(digit * size), size);
+        }
+        let passes: Vec<usize> = (estimator * digits..(estimator + 1) * digits).collect();
+        for layer in 0..net.column_layers {
+            net.read_points(cache, layer, &passes, n, cells, scratch);
+        }
+        average(cells, size, digits, size);
+        let to = states.add(from * net.readouts * d);
+        net.read_rows(cache, cells, n, to, scratch);
+    });
+}
+
+/// Takes the states [estimators, rows, width] of query rows through the last blocks once for
+/// each of `count` nodes, into out [count, rows, outputs]. Every estimator has as many nodes,
+/// one estimator's after another's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tabicl_predict_nodes(
+    net: &Net,
+    nodes: *const Cache,
+    count: usize,
+    estimators: usize,
+    rows: usize,
+    states: *const f32,
+    out: *mut f32,
+    threads: usize,
+) {
+    if rows == 0 {
+        return;
+    }
+    let nodes = std::slice::from_raw_parts(nodes, count);
+    let w = net.width() * net.readouts;
+    // As in `Plan`, blocks of fewer than 16 rows are not worth it.
+    let block = rows.div_ceil(threads.div_ceil(count)).clamp(16, MAX_ROWS);
+    let blocks = rows.div_ceil(block);
+    let most = block.min(rows);
+    let teams = threads.clamp(1, count * blocks);
+    let needs = nodes.iter().map(|node| net.context_scratch(node, 1, most));
+    let scratch = most * w + needs.max().unwrap_or(0);
+    let shared = Shared::new((net, nodes, states, out));
+    share(teams, count * blocks, scratch, |job, mut scratch| {
+        let (net, nodes, states, out) = shared.get();
+        let (node, first) = (job / blocks, job % blocks * block);
+        let n = block.min(rows - first);
+        let from = states.add((node / (count / estimators) * rows + first) * w);
+        let own = scratch.take(n * w);
+        copy_nonoverlapping(from, own, n * w);
+        let out = |_| out.add((node * rows + first) * net.outputs);
+        net.read_context(&nodes[node], &[0], n, own, out, threads / teams, scratch);
+    });
+}
+
+/// Of `count` arrays that start `step` floats apart, into the first.
+unsafe fn average(x: *mut f32, step: usize, count: usize, size: usize) {
+    for i in 1..count {
+        add(x, x.add(i * step), size);
+    }
+    for i in 0..size {
+        *x.add(i) /= count as f32;
+    }
+}
+
 /// Jobs `first..first + jobs` of one step of the cells of every pass: `fit.cell_rows` rows
 /// each. Step 0 embeds them, and step i takes them through column block i - 1. The last one
-/// then makes them rows, whose keys and values it stores for layer 0.
+/// has a job for all digits of the same rows, of which it then makes states.
 ///
 /// A step reads what `tabicl_fit_points` left, so all jobs of the one before must be done.
 #[unsafe(no_mangle)]
@@ -768,19 +889,15 @@ pub unsafe extern "C" fn tabicl_fit_cells(
     jobs: usize,
     threads: usize,
 ) {
-    let (columns, block) = (cache.columns, cache.block(0));
+    let columns = cache.columns;
     let most = fit.cell_rows.min(cache.rows);
     let scratch = net
         .column_scratch(most, columns)
-        .max(net.row_scratch(most, columns))
-        .max(block.scratch(most, 0));
-    if step == net.column_layers && first == 0 {
-        fit.clear_pages(cache, 0, threads.min(jobs));
-    }
+        .max(net.row_scratch(most, columns));
     let shared = Shared::new((net, cache, fit));
     share(threads, jobs, scratch, |job, scratch| {
         let (net, cache, fit) = shared.get();
-        let (d, w) = (net.width(), cache.block(0).width);
+        let d = net.width();
         let (pass, row, n) = fit.part(first + job, fit.cell_rows, cache.rows);
         let from = pass * cache.rows + row;
         let cells = fit.cells.add(from * columns * d);
@@ -795,17 +912,23 @@ pub unsafe extern "C" fn tabicl_fit_cells(
             }
             return;
         };
-        let pass = fit.first_pass + pass;
-        net.read_points(cache, layer, &[pass], n, cells, scratch);
-        if step == net.column_layers {
-            let states = fit.states.add(from * w);
-            net.read_rows(cache, cells, n, states, scratch);
-            for r in 0..n {
-                fit.row_labels.add_to(states.add(r * w), y(r), w);
-            }
-            let to = cache.context(0, pass);
-            cache.block(0).store(states, row, n, None, to, scratch);
+        if step < net.column_layers {
+            net.read_points(cache, layer, &[fit.first_pass + pass], n, cells, scratch);
+            return;
         }
+        let (estimator, apart) = (pass, cache.rows * columns * d);
+        let cells = fit
+            .cells
+            .add((estimator * fit.digits * cache.rows + row) * columns * d);
+        for digit in 0..fit.digits {
+            let pass = fit.first_pass + estimator * fit.digits + digit;
+            net.read_points(cache, layer, &[pass], n, cells.add(digit * apart), scratch);
+        }
+        if fit.digits > 1 {
+            average(cells, apart, fit.digits, n * columns * d);
+        }
+        let states = fit.states.add(from * net.readouts * d);
+        net.read_rows(cache, cells, n, states, scratch);
     });
 }
 
@@ -868,35 +991,56 @@ pub unsafe extern "C" fn tabicl_fit_points(
     });
 }
 
-/// Jobs `first..first + jobs`, of `fit.rows` rows each: brings them to layer `layer`, from 1
-/// on, whose keys and values it stores. All rows must have reached the layer before.
+/// Jobs `first..first + jobs` of `count` nodes, or of all passes that are together, one node's
+/// after another's and of `fit.rows` rows each. They bring the rows to layer `layer`, whose
+/// keys and values they store. Layer 0 is where the states get their labels. All rows must
+/// have reached the layer before.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tabicl_fit_rows(
     net: &Net,
-    cache: &Cache,
-    fit: &Fit,
+    caches: *const Cache,
+    fits: *const Fit,
+    count: usize,
     layer: usize,
     first: usize,
     jobs: usize,
     threads: usize,
 ) {
-    assert!((1..net.layers).contains(&layer));
-    let (block, most) = (cache.block(0), fit.rows.min(cache.rows));
-    let scratch = 2 * most * block.width + block.scratch(most, cache.rows);
-    if first == 0 {
+    assert!(layer < net.layers);
+    let caches = std::slice::from_raw_parts(caches, count);
+    let fits = std::slice::from_raw_parts(fits, count);
+    let mut parts = Vec::new();
+    let mut scratch = 0;
+    for (cache, fit) in caches.iter().zip(fits) {
+        for job in 0..fit.passes * cache.rows.div_ceil(fit.rows) {
+            parts.push((cache, fit, job));
+        }
+        let (block, most) = (cache.block(0), fit.rows.min(cache.rows));
+        scratch = scratch.max(2 * most * block.width + block.scratch(most, cache.rows));
+    }
+    // The nodes of a tree are small, and each has buffers of its own.
+    if let ([cache], [fit], 0) = (caches, fits, first) {
         fit.clear_pages(cache, layer, threads.min(jobs));
     }
-    let shared = Shared::new((cache, fit));
+    let shared = Shared::new(&parts[first..first + jobs]);
     share(threads, jobs, scratch, |job, scratch| {
-        let (cache, fit) = shared.get();
-        let (pass, row, n) = fit.part(first + job, fit.rows, cache.rows);
+        let (cache, fit, job) = shared.get()[job];
+        let (pass, row, n) = fit.part(job, fit.rows, cache.rows);
         let block = cache.block(layer);
-        let x = fit.states.add((pass * cache.rows + row) * block.width);
+        let from = pass * cache.rows + row;
+        let x = fit.states.add(from * block.width);
         let pass = fit.first_pass + pass;
-        let context = cache.context(layer - 1, pass);
-        cache
-            .block(layer - 1)
-            .run(x, n, context, &Crew::ALONE, scratch);
+        if let Some(before) = layer.checked_sub(1) {
+            let context = cache.context(before, pass);
+            cache
+                .block(before)
+                .run(x, n, context, &Crew::ALONE, scratch);
+        } else {
+            for r in 0..n {
+                let x = x.add(r * block.width);
+                fit.row_labels.add_to(x, *fit.y.add(from + r), block.width);
+            }
+        }
         block.store(x, row, n, None, cache.context(layer, pass), scratch);
     });
 }

@@ -6,6 +6,7 @@ pytest.importorskip("huggingface_hub")
 
 from crake.api import ColumnType, ContextSpec, Task
 from crake.models import tabicl
+from crake.native.tabicl import Context
 
 pytestmark = pytest.mark.weights
 MODEL = "tabicl-v2"
@@ -32,6 +33,23 @@ def test_classification_equals_pytorch(paths, case):
     # Rounding: with 33 context rows the paths are 1.04e-5 apart in one of 300 rows.
     made = parity.case(MODEL, Task.CLASSIFICATION, **case)
     parity.check(paths, made, within=2e-5)
+
+
+# Trees of 2 and 3 groups, and one of 10, the first of which has groups again. There a class
+# has three digits, and few rows.
+@pytest.mark.parametrize(
+    "case",
+    [
+        {"context": 120, "classes": 11, "estimators": 3},
+        {"context": 160, "classes": 101, "estimators": 2},
+        {"context": 700, "classes": 25},
+    ],
+    ids=str,
+)
+def test_more_classes_than_outputs_equal_pytorch(paths, case):
+    made = parity.case(MODEL, Task.CLASSIFICATION, **case)
+    parity.check(paths, made, within=2e-5)
+    assert isinstance(paths.compiled.fit(made.spec, lambda: None).context, Context)
 
 
 def test_a_long_context_equals_pytorch(paths):
@@ -71,7 +89,7 @@ def test_regression_equals_pytorch(paths, case):
     parity.check(paths, made, within=5e-5, measure=parity.by_value)
 
 
-def test_a_fit_can_be_interrupted(paths):
-    parity.check_checkpoints(
-        paths, parity.case(MODEL, Task.CLASSIFICATION, 121, estimators=2)
-    )
+@pytest.mark.parametrize("classes", [2, 12])
+def test_a_fit_can_be_interrupted(paths, classes):
+    made = parity.case(MODEL, Task.CLASSIFICATION, 121, classes=classes, estimators=2)
+    parity.check_checkpoints(paths, made)

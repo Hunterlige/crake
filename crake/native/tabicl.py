@@ -1,7 +1,9 @@
 """TabICLv2's network in Rust: `native/src/tabicl.rs`, whose structs these mirror."""
 
 import ctypes
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -10,7 +12,14 @@ from torch.nn import Embedding, Linear, Module
 
 from crake.backend import Checkpoint
 from crake.models.blocks import InducedBlock, turns
-from crake.models.tabicl_network import TabICLNetwork
+from crake.models.tabicl_network import (
+    CLASSES,
+    Node,
+    TabICLNetwork,
+    answers,
+    by_digit,
+    grow,
+)
 from crake.native import by_input, library, pointer, units, unsupported
 from crake.native.sdm import Block, BlockWeights, blocks
 
@@ -24,7 +33,9 @@ _CELLS_AT_ONCE = 1 << 19
 """How many cells of several estimators a fit holds at once, at 512 bytes each."""
 _CELLS_PER_JOB = 1024
 _ROWS_PER_JOB = 64
-"""A fit's jobs have more rows only where a thread's part of a unit has room for them."""
+"""A fit's jobs have more only where a thread's part of a unit has room for them, and those of
+a tree never do. Theirs are a multiple of these:"""
+_PANEL = 16
 
 
 class _Net(ctypes.Structure):
@@ -88,31 +99,42 @@ class _Fit(ctypes.Structure):
         ("states", ctypes.c_void_p),
         ("first_pass", ctypes.c_size_t),
         ("passes", ctypes.c_size_t),
+        ("digits", ctypes.c_size_t),
         ("cell_rows", ctypes.c_size_t),
         ("rows", ctypes.c_size_t),
     ]
 
 
 @dataclass(frozen=True, eq=False)
+class Rows:
+    """What the last layers read, of so many passes."""
+
+    keys: Tensor
+    """[layers, passes, heads, channels, rows]"""
+    values: Tensor
+    """[layers, passes, heads, rows, channels]"""
+    factors: Tensor
+    """[layers, width]: the blocks' query scaling for so many rows"""
+
+
+@dataclass(frozen=True, eq=False)
 class Context:
-    """What queries read, with `passes` estimators, each with its own order of C columns."""
+    """What queries read, with `passes` estimators, each with its own order of C columns.
+    With more classes than outputs there is a pass for each digit of an estimator's
+    classes."""
 
     point_keys: Tensor
     """[column layers, passes, C, heads, channels, points], which the cells read"""
     point_values: Tensor
     """[column layers, passes, C, heads, points, channels]"""
-    keys: Tensor
-    """[layers, passes, heads, channels, rows], which the rows read"""
-    values: Tensor
-    """[layers, passes, heads, rows, channels]"""
-    factors: Tensor
-    """[layers, width]: the last blocks' query scaling for so many rows"""
     rotation: Tensor
     """[2, tokens, channels / 2]: cosines and sines of a row's tokens"""
+    trees: list[Node[Rows]]
+    """One node for all estimators, or with more classes than outputs, a tree for each."""
 
 
 class TabICLLoops:
-    """For no more classes than the network has outputs, and for at least one column."""
+    """For at least one column."""
 
     def __init__(self, loops: ctypes.CDLL, network: TabICLNetwork) -> None:
         self._cells = loops.tabicl_fit_cells
@@ -121,7 +143,16 @@ class TabICLLoops:
         self._predict = loops.tabicl_predict_rows
         self._block = loops.tabicl_fit_block
         self._block.restype = ctypes.c_size_t
-        for function in (self._cells, self._points, self._rows, self._predict):
+        self._states = loops.tabicl_predict_states
+        self._nodes = loops.tabicl_predict_nodes
+        for function in (
+            self._cells,
+            self._points,
+            self._rows,
+            self._predict,
+            self._states,
+            self._nodes,
+        ):
             function.restype = None
         embedding, context = network.row_embedding, network.icl_block
         self._inv_freq = embedding.inv_freq
@@ -181,73 +212,90 @@ class TabICLLoops:
             outputs=self._outputs,
         )
 
-    def fit(self, x: Tensor, y: Tensor, checkpoint: Checkpoint) -> Context:
-        """Prepared rows x [passes, rows, columns] with labels y [passes, rows], which are
-        classes or numbers."""
-        passes, rows, columns = x.shape
+    def fit(
+        self, x: Tensor, y: Tensor, classes: int, checkpoint: Checkpoint
+    ) -> Context:
+        """Prepared rows x [estimators, rows, columns] with labels y [estimators, rows],
+        which are classes, or numbers if there are 0."""
+        estimators, rows, columns = x.shape
         net, d, heads = self._net, self._width, self._heads
         wide = net.readouts * d
+        digits, cell_labels = 1, y
+        if classes > CLASSES:
+            by_estimator = by_digit(y, classes).movedim(0, 1)
+            digits, cell_labels = by_estimator.shape[1], by_estimator.flatten(0, 1)
+            x = x.repeat_interleave(digits, dim=0)
         point_blocks, _kept = blocks(self._point_blocks, rows)
-        factors = blocks(self._blocks, rows)[1]
         turn = turns(self._inv_freq, net.readouts + columns)
-        points = (net.column_layers, passes, columns, heads)
-        contexts = (net.layers, passes, self._wide_heads)
-        channels = wide // self._wide_heads
+        points = (net.column_layers, estimators * digits, columns, heads)
         context = Context(
             point_keys=torch.empty(*points, d // heads, net.inducing),
             point_values=torch.empty(*points, net.inducing, d // heads),
-            keys=torch.empty(*contexts, channels, rows),
-            values=torch.empty(*contexts, rows, channels),
-            factors=torch.stack([f for f in factors if f is not None]),
             rotation=torch.stack([t[:, 0] for t in turn]),
+            trees=[],
         )
-        held, _blocks = self._struct(context)
+        together = None if digits > 1 else self._empty(estimators, rows)
+        if together is not None:
+            context.trees.append(Node(classes, together))
+        held, _blocks = self._struct(context, together)
+        held.rows = rows
 
-        y = y.float().contiguous()
-        at_once = min(passes, max(1, _CELLS_AT_ONCE // (rows * columns)))
-        # A long context's jobs stay short, since a predict may wait for one.
-        most = max(_ROWS_PER_JOB, _PAIRS_PER_THREAD // rows)
-        row_block = self._fit_block(at_once, rows, most)
-        cells = torch.empty(at_once, rows, columns, d)
+        y, cell_labels = (t.float().contiguous() for t in (y, cell_labels))
+        most = max(1, _CELLS_AT_ONCE // (rows * columns * digits))
+        at_once = min(estimators, most)
+        cells = torch.empty(at_once * digits, rows, columns, d)
         states = torch.empty(at_once, rows, wide)
+        most = max(1, _CELLS_PER_JOB // columns)
+        if digits == 1:
+            cell_rows = self._fit_block(at_once, rows, most)
+            # A long context's jobs stay short, since a predict may wait for one.
+            most = max(_ROWS_PER_JOB, _PAIRS_PER_THREAD // rows)
+            each = self._fit_block(at_once, rows, most)
+        else:
+            each = _rows_per_job(rows, at_once)
+            cell_rows = min(each, most)
         fit = _Fit(
             points=point_blocks,
             cell_labels=self._cell_labels,
             row_labels=self._row_labels,
             cells=cells.data_ptr(),
             states=states.data_ptr(),
-            cell_rows=self._fit_block(at_once, rows, max(1, _CELLS_PER_JOB // columns)),
-            rows=row_block,
+            digits=digits,
+            cell_rows=cell_rows,
+            rows=each,
         )
-
-        def share(run: Any, layer: int, jobs: int, pairs: int) -> None:
-            """Jobs that each take as long as so many pairs of a row and a context row."""
-            for unit in units(jobs, _PAIRS_PER_THREAD // pairs):
-                numbers = (layer, unit.start, len(unit), torch.get_num_threads())
-                run(
-                    ctypes.byref(net),
-                    ctypes.byref(held),
-                    ctypes.byref(fit),
-                    *map(ctypes.c_size_t, numbers),
-                )
-                checkpoint()
-
-        for first in range(0, passes, at_once):
-            some = min(at_once, passes - first)
-            fit.first_pass, fit.passes = first, some
-            fit.x = pointer(x[first : first + some], some, rows, columns)
-            fit.y = pointer(y[first : first + some], some, rows)
+        structs = [ctypes.byref(struct) for struct in (net, held, fit)]
+        run_cells = partial(self._cells, *structs)
+        run_points = partial(self._points, *structs)
+        for first in range(0, estimators, at_once):
+            some = min(at_once, estimators - first)
+            passes = slice(first * digits, (first + some) * digits)
+            fit.first_pass, fit.passes = passes.start, some * digits
+            fit.x = pointer(x[passes], some * digits, rows, columns)
+            fit.y = pointer(cell_labels[passes], some * digits, rows)
             cell_jobs = some * -(-rows // fit.cell_rows)
             cell_pairs = fit.cell_rows * columns * _CELL_PAIRS
             for layer in range(net.column_layers):
-                share(self._cells, layer, cell_jobs, cell_pairs)
-                share(self._points, layer, some * columns, rows * _POINT_PAIRS)
+                _share(run_cells, checkpoint, layer, cell_jobs * digits, cell_pairs)
+                jobs = some * digits * columns
+                _share(run_points, checkpoint, layer, jobs, rows * _POINT_PAIRS)
             # The row blocks take at most as long as all column blocks.
-            cell_pairs *= 1 + net.column_layers
-            share(self._cells, net.column_layers, cell_jobs, cell_pairs)
-            jobs = some * -(-rows // row_block)
-            for layer in range(1, net.layers):
-                share(self._rows, layer, jobs, row_block * rows)
+            cell_pairs *= digits + net.column_layers
+            _share(run_cells, checkpoint, net.column_layers, cell_jobs, cell_pairs)
+            if together is not None:
+                self._fit_rows([(held, fit)], checkpoint)
+                continue
+            nodes: list[tuple[Rows, Tensor, Tensor]] = []
+
+            def store(x: Tensor, labels: Tensor, nodes: Any = nodes) -> Rows:
+                made = self._empty(1, len(x))
+                # A copy, since a group's rows go on from the same states.
+                nodes.append((made, x.clone(), labels.float()))
+                return made
+
+            for one, labels in zip(states[:some], y[first : first + some], strict=True):
+                context.trees.append(grow(one, labels.long(), classes, store))
+            self._fit_nodes(nodes, checkpoint)
         return context
 
     def _fit_block(self, passes: int, rows: int, most: int) -> int:
@@ -255,55 +303,168 @@ class TabICLLoops:
         numbers = (torch.get_num_threads(), passes, rows, most)
         return int(self._block(*map(ctypes.c_size_t, numbers)))
 
+    def _empty(self, passes: int, rows: int) -> Rows:
+        net, heads = self._net, self._wide_heads
+        sizes = (net.layers, passes, heads)
+        channels = net.readouts * self._width // heads
+        factors = blocks(self._blocks, rows)[1]
+        return Rows(
+            keys=torch.empty(*sizes, channels, rows),
+            values=torch.empty(*sizes, rows, channels),
+            factors=torch.stack([f for f in factors if f is not None]),
+        )
+
+    def _fit_nodes(
+        self, nodes: list[tuple[Rows, Tensor, Tensor]], checkpoint: Checkpoint
+    ) -> None:
+        """Fills what each node stores of its own rows, states [rows, width] with labels
+        [rows]."""
+        wide = self._net.readouts * self._width
+        structs = [self._struct(None, rows) for rows, _, _ in nodes]
+        each = _rows_per_job(sum(len(labels) for _, _, labels in nodes))
+        fits = [
+            _Fit(
+                y=pointer(labels, len(labels)),
+                row_labels=self._row_labels,
+                states=pointer(states, len(labels), wide),
+                passes=1,
+                rows=each,
+            )
+            for _, states, labels in nodes
+        ]
+        helds = [held for held, _ in structs]
+        self._fit_rows([*zip(helds, fits, strict=True)], checkpoint)
+
+    def _fit_rows(
+        self, nodes: list[tuple[_Cache, _Fit]], checkpoint: Checkpoint
+    ) -> None:
+        """Together, since a small node alone would leave threads idle."""
+        helds = (_Cache * len(nodes))(*(held for held, _ in nodes))
+        fits = (_Fit * len(nodes))(*(fit for _, fit in nodes))
+        each = [f.passes * -(-h.rows // f.rows) for h, f in nodes]
+        jobs = sum(each)
+        rows = sum(n * h.rows for n, (h, _) in zip(each, nodes, strict=True))
+        pairs = fits[0].rows * -(-rows // jobs)
+        run = partial(self._rows, ctypes.byref(self._net), helds, fits)
+        for layer in range(self._net.layers):
+            _share(run, checkpoint, layer, jobs, pairs, len(nodes))
+
     def predict(self, context: Context, x: Tensor) -> Tensor:
-        """The network's outputs [passes, rows, outputs] for prepared rows x [passes, rows,
-        columns]."""
-        held, _blocks = self._struct(context)
-        passes, rows, columns = x.shape
-        if passes != held.passes or columns != held.columns:
+        """The network's outputs [estimators, rows, outputs] for prepared rows x
+        [estimators, rows, columns]."""
+        trees = context.trees
+        together = None if trees[0].children else trees[0].rows
+        held, _blocks = self._struct(context, together)
+        estimators, rows, columns = x.shape
+        digits = 1 if together is not None else held.passes // len(trees)
+        if estimators * digits != held.passes or columns != held.columns:
             raise ValueError(f"{tuple(x.shape)} for {held.passes} x {held.columns}")
         x = x.contiguous()
-        out = torch.empty(passes, rows, self._outputs)
-        self._predict(
+        if together is not None:
+            out = torch.empty(estimators, rows, self._outputs)
+            self._predict(
+                ctypes.byref(self._net),
+                ctypes.byref(held),
+                ctypes.c_size_t(rows),
+                ctypes.c_void_p(pointer(x, *x.shape)),
+                ctypes.c_void_p(out.data_ptr()),
+                ctypes.c_size_t(torch.get_num_threads()),
+            )
+            return out
+
+        states = torch.empty(estimators, rows, self._net.readouts * self._width)
+        self._states(
             ctypes.byref(self._net),
             ctypes.byref(held),
+            ctypes.c_size_t(digits),
             ctypes.c_size_t(rows),
             ctypes.c_void_p(pointer(x, *x.shape)),
+            ctypes.c_void_p(states.data_ptr()),
+            ctypes.c_size_t(torch.get_num_threads()),
+        )
+        # Every estimator has as many, since only the number of classes decides that.
+        nodes = [node for tree in trees for node in _stored(tree)]
+        structs = [self._struct(None, node) for node in nodes]
+        out = torch.empty(len(nodes), rows, self._outputs)
+        self._nodes(
+            ctypes.byref(self._net),
+            (_Cache * len(nodes))(*(held for held, _ in structs)),
+            ctypes.c_size_t(len(nodes)),
+            ctypes.c_size_t(estimators),
+            ctypes.c_size_t(rows),
+            ctypes.c_void_p(states.data_ptr()),
             ctypes.c_void_p(out.data_ptr()),
             ctypes.c_size_t(torch.get_num_threads()),
         )
-        return out
+        # `answers` reads the nodes in the same order.
+        outs = iter(out)
+        return torch.stack([answers(tree, lambda _: next(outs)) for tree in trees])
 
-    def _struct(self, context: Context) -> tuple[_Cache, object]:
-        """The context as Rust reads it, and what to keep alive with it, beside the
-        context."""
+    def _struct(
+        self, context: Context | None, rows: Rows | None
+    ) -> tuple[_Cache, object]:
+        """The parts of a context as Rust reads them, and what to keep alive with it,
+        beside them."""
         net, d = self._net, self._width
         wide = net.readouts * d
-        point_keys, keys, values = context.point_keys, context.keys, context.values
-        _, passes, columns, *_ = point_keys.shape
-        rows = keys.shape[-1]
+        held = _Cache()
+        if context is not None:
+            _, passes, columns, *_ = context.point_keys.shape
+            points = (net.column_layers, passes, columns, self._heads)
+            channels, tokens = d // self._heads, net.readouts + columns
+            held.point_keys = pointer(
+                context.point_keys, *points, channels, net.inducing
+            )
+            held.point_values = pointer(
+                context.point_values, *points, net.inducing, channels
+            )
+            turn = pointer(context.rotation, 2, tokens, channels // 2)
+            held.cos = turn
+            held.sin = turn + tokens * channels // 2 * ctypes.sizeof(ctypes.c_float)
+            held.passes, held.columns = passes, columns
+        if rows is None:
+            return held, None
+        _, passes, _, channels, count = rows.keys.shape
         layers = type(self._context_blocks).from_buffer_copy(self._context_blocks)
-        factors = pointer(context.factors, net.layers, wide)
+        factors = pointer(rows.factors, net.layers, wide)
         for i, block in enumerate(layers):
             block.factor = factors + i * wide * ctypes.sizeof(ctypes.c_float)
-        points = (net.column_layers, passes, columns, self._heads)
-        contexts = (net.layers, passes, self._wide_heads)
-        channels, wide_channels = d // self._heads, wide // self._wide_heads
-        tokens = net.readouts + columns
-        turn = pointer(context.rotation, 2, tokens, channels // 2)
-        held = _Cache(
-            blocks=ctypes.addressof(layers),
-            point_keys=pointer(point_keys, *points, channels, net.inducing),
-            point_values=pointer(context.point_values, *points, net.inducing, channels),
-            keys=pointer(keys, *contexts, wide_channels, rows),
-            values=pointer(values, *contexts, rows, wide_channels),
-            cos=turn,
-            sin=turn + tokens * channels // 2 * ctypes.sizeof(ctypes.c_float),
-            passes=passes,
-            columns=columns,
-            rows=rows,
-        )
+        sizes = (net.layers, passes, self._wide_heads)
+        held.blocks = ctypes.addressof(layers)
+        held.keys = pointer(rows.keys, *sizes, channels, count)
+        held.values = pointer(rows.values, *sizes, count, channels)
+        held.passes, held.rows = passes, count
         return held, layers
+
+
+def _share(
+    run: Callable[..., None],
+    checkpoint: Checkpoint,
+    layer: int,
+    jobs: int,
+    pairs: int,
+    *more: int,
+) -> None:
+    """Jobs that each take as long as so many pairs of a row and a context row."""
+    for unit in units(jobs, _PAIRS_PER_THREAD // pairs):
+        numbers = (*more, layer, unit.start, len(unit), torch.get_num_threads())
+        run(*map(ctypes.c_size_t, numbers))
+        checkpoint()
+
+
+def _stored(node: Node[Rows]) -> Iterator[Rows]:
+    """Of a tree, each node before its children."""
+    if node.rows is not None:
+        yield node.rows
+    for child in node.children:
+        yield from _stored(child)
+
+
+def _rows_per_job(rows: int, passes: int = 1) -> int:
+    """Of a tree, such that also few rows have a job for every thread. In jobs of 64, 150 rows
+    on 8 threads took half as long again as on PyTorch."""
+    each = -(-rows // max(1, torch.get_num_threads() // passes))
+    return min(-(-each // _PANEL) * _PANEL, _ROWS_PER_JOB)
 
 
 def _tensor(value: object) -> Tensor:
