@@ -3,13 +3,17 @@
 //!
 //! Adapted from TabDPT (Apache-2.0) and rewritten in Rust; see THIRD_PARTY_NOTICES.md.
 
+use crate::blas::{Matrix, multiply};
 use crate::ops::*;
-use crate::team::{Scratch, Shared, share, share_queries};
+use crate::team::{Crew, Queries, Scratch, Shared, share, share_queries, with_crew};
 
 const NORM_EPS: f32 = 1e-5;
 const HEAD_NORM_EPS: f32 = 1e-8;
 /// Rows per job of a fit. More leave threads waiting for the last one of a layer.
 const FIT_ROWS: usize = 32;
+/// Up to this many query rows, all threads take them through the network together on x86. With
+/// 1,000 context rows and 8 threads, 100 rows took half as long as with `share_queries`.
+const FEW: usize = 100;
 
 #[repr(C)]
 pub struct Layer {
@@ -50,6 +54,89 @@ pub struct Cache {
     scale: f32,
 }
 
+/// Threads of the crew for a few query rows, which share every step on x86: a step's weights
+/// are megabytes that one thread waits for. Elsewhere only `attend` shares them.
+pub fn crew_size(threads: usize) -> usize {
+    if cfg!(target_arch = "x86_64") {
+        threads
+    } else {
+        1
+    }
+}
+
+/// `share_queries`, but up to `FEW` rows go through the network together on x86, with all
+/// threads as their crew.
+pub fn share_rows(
+    threads: usize,
+    passes: usize,
+    rows: usize,
+    scratch: impl Fn(usize) -> usize,
+    job: impl Fn(Queries, Scratch) + Sync,
+) {
+    if crew_size(threads) == 1 || passes > 1 || rows == 0 || rows > FEW {
+        return share_queries(threads, passes, rows, scratch, job);
+    }
+    let all = Queries {
+        pass: 0,
+        first: 0,
+        rows,
+        threads,
+    };
+    share(1, 1, scratch(rows), |_, scratch| job(all, scratch));
+}
+
+/// `linear` in a few jobs, each of which writes some of the outputs.
+pub unsafe fn linear_shared(
+    x: *const f32,
+    weight: *const f32,
+    beta: f32,
+    out: *mut f32,
+    (n, inputs, outputs): (usize, usize, usize),
+    crew: &Crew,
+    scratch: Scratch,
+) {
+    if crew.threads == 1 {
+        return linear(x, weight, beta, out, n, inputs, outputs);
+    }
+    let some = outputs.div_ceil(crew.threads).next_multiple_of(64);
+    let shared = Shared::new((x, weight, out));
+    crew.share(outputs.div_ceil(some), scratch, |j, _| {
+        let (x, weight, out) = shared.get();
+        let from = j * some;
+        let weight = Matrix {
+            at: weight.add(from),
+            step: outputs,
+        };
+        let out = Matrix {
+            at: out.add(from),
+            step: outputs,
+        };
+        let sizes = (n, inputs, some.min(outputs - from));
+        multiply(1.0, dense(x, inputs), weight, beta, out, sizes, 1);
+    });
+}
+
+/// `attend` with a job for each head.
+pub unsafe fn attend_shared(
+    q: *const f32,
+    context: Context,
+    scale: f32,
+    gate: *const f32,
+    out: *mut f32,
+    n: usize,
+    crew: &Crew,
+    scratch: Scratch,
+) {
+    let (heads, channels) = (context.sizes.heads, context.sizes.channels);
+    let d = heads * channels;
+    let shared = Shared::new((q, context, gate, out));
+    crew.share(heads, scratch, |head, scratch| {
+        let (q, context, gate, out) = shared.get();
+        let (q, out) = (q.add(head * channels), out.add(head * channels));
+        attend_head(head, q, d, context, scale, gate, out, d, n, scratch);
+    });
+}
+
 impl Net {
     unsafe fn layer(&self, i: usize) -> &Layer {
         assert!(i < self.depth);
@@ -88,6 +175,7 @@ impl Net {
         x: *mut f32,
         n: usize,
         threads: usize,
+        crew: &Crew,
         mut scratch: Scratch,
     ) {
         let (d, heads, ff) = (self.width, self.heads, self.ff);
@@ -96,23 +184,27 @@ impl Net {
         let read = scratch.take(n * d);
         let gate = scratch.take(n * heads);
         layer_norm(x, w.attn_gain, w.attn_bias, NORM_EPS, h, n, d);
-        linear(h, w.q_proj, 0.0, q, n, d, d);
-        linear(q, w.q_gate, 0.0, gate, n, d, heads);
+        linear_shared(h, w.q_proj, 0.0, q, (n, d, d), crew, scratch);
+        linear_shared(q, w.q_gate, 0.0, gate, (n, d, heads), crew, scratch);
         sigmoid(gate, n * heads);
         rms_norm(q, w.q_gain, HEAD_NORM_EPS, 1.0, q, n * heads, d / heads);
-        attend(q, context, scale, gate, h, d, n, threads, scratch);
-        linear(h, w.out_proj, 0.0, read, n, d, d);
+        if crew.threads > 1 {
+            attend_shared(q, context, scale, gate, h, n, crew, scratch);
+        } else {
+            attend(q, context, scale, gate, h, d, n, threads, scratch);
+        }
+        linear_shared(h, w.out_proj, 0.0, read, (n, d, d), crew, scratch);
         add(x, read, n * d);
 
         layer_norm(x, w.ff_gain, w.ff_bias, NORM_EPS, h, n, d);
         let up = scratch.take(2 * n * ff);
         let gated = scratch.take(n * ff);
-        linear(h, w.up, 0.0, up, n, d, 2 * ff);
+        linear_shared(h, w.up, 0.0, up, (n, d, 2 * ff), crew, scratch);
         for r in 0..n {
             let gate = up.add(2 * r * ff);
             silu_times(gate, gate.add(ff), gated.add(r * ff), ff);
         }
-        linear(gated, w.down, 1.0, x, n, ff, d);
+        linear_shared(gated, w.down, 1.0, x, (n, ff, d), crew, scratch);
     }
 
     /// Stores the keys and values of context rows x [n, width], the first being row `first`.
@@ -150,14 +242,16 @@ pub unsafe extern "C" fn tabdpt_predict_rows(
 ) {
     let shared = Shared::new((net, cache, x));
     let scratch = |n| net.scratch(n, cache);
-    share_queries(threads, cache.passes, rows, scratch, |some, scratch| {
+    share_rows(threads, cache.passes, rows, scratch, |some, scratch| {
         let (net, cache, x) = shared.get();
         let x = x.add((some.pass * rows + some.first) * net.width);
-        for i in 0..net.depth {
-            let context = net.context(cache, i, some.pass);
-            let (n, threads) = (some.rows, some.threads);
-            net.run_layer(net.layer(i), context, cache.scale, x, n, threads, scratch);
-        }
+        let (n, threads) = (some.rows, some.threads);
+        with_crew(crew_size(threads), net.scratch(n, cache), |crew| {
+            for i in 0..net.depth {
+                let (w, context) = (net.layer(i), net.context(cache, i, some.pass));
+                net.run_layer(w, context, cache.scale, x, n, threads, crew, scratch);
+            }
+        });
     });
 }
 
@@ -186,7 +280,16 @@ pub unsafe extern "C" fn tabdpt_fit_rows(
         let x = x.add(first * net.width);
         if let Some(before) = layer.checked_sub(1) {
             let context = net.context(cache, before, 0);
-            net.run_layer(net.layer(before), context, cache.scale, x, n, 1, scratch);
+            net.run_layer(
+                net.layer(before),
+                context,
+                cache.scale,
+                x,
+                n,
+                1,
+                &Crew::ALONE,
+                scratch,
+            );
         }
         let labels = labels.add(first * net.label);
         let to = net.context(cache, layer, 0);

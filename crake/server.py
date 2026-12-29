@@ -451,7 +451,9 @@ def _refuse_infinity(columns: Mapping[str, pa.ChunkedArray], where: str) -> None
         same = {n: c for n, c in columns.items() if c.type == dtype}
         # All columns as one, since each call costs more than checking a short column.
         chunks = [chunk for column in same.values() for chunk in column.chunks]
-        if chunks and sum(map(len, chunks)) <= _CELLS_PER_STEP:
+        if not chunks:
+            continue
+        if sum(map(len, chunks)) <= _CELLS_PER_STEP:
             # One array of few cells is quicker to make than to check many.
             chunks = [pa.concat_arrays(chunks)]
         if not pc.any(pc.is_inf(pa.chunked_array(chunks, dtype))).as_py():
@@ -630,6 +632,8 @@ def _text_bytes(chunk: pa.Array) -> int:
 def _cast(
     name: str, column: pa.ChunkedArray, dtype: pa.DataType, where: str
 ) -> pa.ChunkedArray:
+    if column.type == dtype:
+        return column
     try:
         if pa.types.is_dictionary(column.type):
             column = column.cast(column.type.value_type)

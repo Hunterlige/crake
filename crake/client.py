@@ -10,9 +10,13 @@ from typing import Any, Protocol
 
 import httpx
 import pyarrow as pa
+import pyarrow.compute
 
 from crake import api
 from crake.tables import plain
+
+# pyarrow generates its compute functions at import, so type checkers can't see them.
+pc: Any = pyarrow.compute
 
 BASE_URL_ENV = "CRAKE_BASE_URL"
 API_KEY_ENV = "CRAKE_API_KEY"
@@ -30,6 +34,8 @@ _ERRORS = {
 _RELEASE_TIMEOUT_SECONDS = 2.0
 _MAX_ANSWER_BYTES = 256 << 20
 _MAX_MESSAGE_CHARACTERS = 2000
+_FLOAT64 = pa.float64()
+_FEW_CELLS = 1 << 16
 # It goes into paths, so another one could lead the client's key to another endpoint.
 _is_session_id = re.compile(r"(?!\.+$)[\w.~:=-]{1,256}", re.ASCII).fullmatch
 
@@ -242,8 +248,38 @@ class Session:
 
 def _sendable(rows: ArrowTable) -> pa.Table:
     table = pa.table(rows)
+    ready = finite_floats(table.columns)
     # The server refuses string_view columns, and schemas have no type for dictionaries.
-    return pa.table([plain(c) for c in table.columns], names=table.column_names)
+    columns = [
+        column if is_ready else plain(column)
+        for column, is_ready in zip(table.columns, ready, strict=True)
+    ]
+    return pa.table(columns, names=table.column_names)
+
+
+def finite_floats(columns: Sequence[pa.ChunkedArray]) -> list[bool]:
+    """Which columns are float64 without NaN or infinity, so that `plain` would not
+    change them. All False if any float64 column holds one.
+
+    They are checked as one, since each of pyarrow's calls takes some 5 us however short
+    the column, and `plain` some 70 us where pandas is not installed: pyarrow then looks
+    for it again each time.
+    """
+    same = [column.type == _FLOAT64 for column in columns]
+    chunks = [
+        chunk
+        for column, is_float in zip(columns, same, strict=True)
+        if is_float
+        for chunk in column.chunks
+    ]
+    if not chunks:
+        return [False] * len(columns)
+    if sum(map(len, chunks)) <= _FEW_CELLS:
+        # One array of few cells is quicker to make than to check many.
+        chunks = [pa.concat_arrays(chunks)]
+    finite = pc.all(pc.is_finite(pa.chunked_array(chunks, _FLOAT64))).as_py()
+    # None if there are no values at all, only nulls.
+    return same if finite is not False else [False] * len(columns)
 
 
 def _dtype(kind: pa.DataType) -> str:

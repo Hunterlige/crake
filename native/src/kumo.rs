@@ -568,7 +568,13 @@ unsafe fn read_own_row(
 /// have. Few rows mostly wait for memory and for the matrix units, of which 10 performance
 /// cores of an M4 Max share two: a third thread then cost more than it saved. It takes several
 /// rows that read many others to keep 6 busy, and more were slower again.
+///
+/// Every core of an x86 CPU has its own vector units: on a Xeon 6438M, 8 threads answered one
+/// row in less than half the time of 2, and 16 rows in half. More were not measured.
 fn crew_size(threads: usize, n: usize, context: usize) -> usize {
+    if cfg!(target_arch = "x86_64") {
+        return threads.min(8);
+    }
     const PAIRS: usize = 1 << 14;
     let most = if threads >= 5 && n > 1 && n * context >= PAIRS {
         6
@@ -585,9 +591,10 @@ const PAUSE: Duration = Duration::from_millis(5);
 /// When a predict last ended.
 static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// Whether predicts follow each other without a pause.
+/// Whether predicts follow each other without a pause, or a pause does not matter: on a Xeon,
+/// 8 threads took a third of one thread's time after 30 ms too.
 fn is_busy() -> bool {
-    ENDED.lock().unwrap().is_some_and(|t| t.elapsed() < PAUSE)
+    cfg!(target_arch = "x86_64") || ENDED.lock().unwrap().is_some_and(|t| t.elapsed() < PAUSE)
 }
 
 /// Answers query rows x [rows, features], numbers and category codes with NaN where there is
@@ -650,7 +657,10 @@ pub unsafe extern "C" fn kumo_predict_rows(
                 wide = some_rows.threads.min(all / TOKENS_PER_THREAD);
             }
             let shares_tokens = wide > threads;
-            let apart = threads > 1 && n > 1 && !shares_tokens;
+            // On x86, rows that would leave half of the crew idle share it instead: 2 rows with
+            // 4 or 8 threads then took a tenth less time.
+            let fills = cfg!(target_arch = "aarch64") || 2 * n > threads;
+            let apart = threads > 1 && n > 1 && fills && !shares_tokens;
             let some = if apart {
                 some.min(n.div_ceil(threads))
             } else {
@@ -702,6 +712,62 @@ pub unsafe extern "C" fn kumo_predict_rows(
     );
     *ENDED.lock().unwrap() = Some(Instant::now());
 }
+
+/// Has the system clear the pages of buffers that all threads are about to write to, each
+/// thread its own. Keys lie by channel, so that the threads write to the same pages, and all
+/// of them would clear every new page: a tenth of a fit of 1,000 rows. Pages that are there
+/// already keep what they hold.
+#[cfg(target_arch = "x86_64")]
+unsafe fn clear_pages(threads: usize, buffers: [*const f32; 2], floats: usize) {
+    unsafe extern "C" {
+        fn madvise(at: *mut std::ffi::c_void, bytes: usize, advice: i32) -> i32;
+    }
+    const MADV_HUGEPAGE: i32 = 14;
+    const MADV_POPULATE_WRITE: i32 = 23;
+    const PAGE: usize = 1 << 12;
+    const PART: usize = 1 << 21;
+    // A unit of a fit must stay short, also where it clears the pages of a whole layer: 32 MiB take
+    // a thread 11 ms.
+    if 2 * 4 * floats > threads * (32 << 20) {
+        return;
+    }
+    let shared = Shared::new(buffers);
+    let ends = |at: *const f32| {
+        let (from, to) = (at.addr(), at.addr() + 4 * floats);
+        (from.next_multiple_of(PAGE), to / PAGE * PAGE)
+    };
+    // Older kernels refuse, and then the pages are cleared as they are written to.
+    let advise = |at: *const f32, from: usize, to: usize, advice| {
+        if from < to {
+            let at = at.wrapping_byte_add(from - at.addr());
+            unsafe { madvise(at.cast_mut().cast(), to - from, advice) };
+        }
+    };
+    for at in buffers {
+        let (from, to) = ends(at);
+        advise(
+            at,
+            from.next_multiple_of(PART),
+            to / PART * PART,
+            MADV_HUGEPAGE,
+        );
+    }
+    // Parts end where large pages do, so that no two threads clear the same one.
+    let parts = (4 * floats).div_ceil(PART) + 1;
+    share(threads, 2 * parts, 0, |j, _| {
+        let at = shared.get()[j / parts];
+        let (from, to) = ends(at);
+        let part = (from / PART + j % parts) * PART;
+        advise(
+            at,
+            part.max(from),
+            (part + PART).min(to),
+            MADV_POPULATE_WRITE,
+        );
+    });
+}
+#[cfg(target_arch = "aarch64")]
+unsafe fn clear_pages(_: usize, _: [*const f32; 2], _: usize) {}
 
 /// Brings the context rows `first..first + rows` to column layer `layer`. After the last layer
 /// it stores the rows' input of the blocks that read rows. The cache has one pass.
@@ -764,6 +830,10 @@ pub unsafe extern "C" fn kumo_fit_store(
     rows: usize,
     threads: usize,
 ) {
+    if layer == 0 && column == 0 && first == 0 {
+        let floats = fit.some_columns * cache.rows * net.width;
+        clear_pages(threads, [fit.cell_keys, fit.cell_values], floats);
+    }
     let block = &*cache.inducing.add(layer);
     let shared = Shared::new((net, cache, fit, block));
     let some = STORED_ROWS.min(rows);
@@ -865,6 +935,23 @@ pub unsafe extern "C" fn kumo_fit_points(
     });
 }
 
+/// Rows per job of a fit's steps that read no other rows.
+#[cfg(target_arch = "aarch64")]
+fn rows_per_job(rows: usize, threads: usize) -> usize {
+    let part = (rows / (2 * threads)).next_multiple_of(TOGETHER);
+    part.clamp(FIT_ROWS, MAX_ROWS)
+}
+/// Whole tiles of rows, in as many jobs per thread as leave the least to the busiest one: 1,000
+/// rows on 8 threads are one job of up to 132 each, where two of 72 would be 144.
+#[cfg(target_arch = "x86_64")]
+fn rows_per_job(rows: usize, threads: usize) -> usize {
+    let part = |jobs: usize| rows.div_ceil(threads * jobs).next_multiple_of(TOGETHER);
+    let fewest = rows.div_ceil(threads * MAX_ROWS).max(1);
+    let jobs = (fewest..fewest + 3).filter(|&jobs| jobs == fewest || part(jobs) >= FIT_ROWS);
+    let jobs = jobs.min_by_key(|&jobs| jobs * part(jobs));
+    part(jobs.unwrap_or(fewest)).max(FIT_ROWS)
+}
+
 /// Brings the context rows `first..first + rows` to layer `layer` of those that read rows, and
 /// stores their keys and values. All rows must have reached the layer before.
 ///
@@ -887,12 +974,16 @@ pub unsafe extern "C" fn kumo_fit_rows(
         values: *fit.values.add(layer),
         sizes: (*cache.row.add(layer)).sizes(cache.rows),
     };
+    if first == 0 {
+        let to = context(layer);
+        let floats = to.sizes.stored_heads * to.sizes.channels * cache.rows;
+        clear_pages(threads, [to.keys, to.values], floats);
+    }
     let block = &*cache.row.add(layer);
     let x = fit.x_rows.add(first * d);
     // Rows per job that reads no others: more of them share each copy that BLAS makes of the
     // weights.
-    let part = (rows / (2 * threads.max(1))).next_multiple_of(TOGETHER);
-    let part = part.clamp(FIT_ROWS, MAX_ROWS);
+    let part = rows_per_job(rows, threads.max(1));
     let small = block.scratch(part.min(rows), 0);
     let jobs = rows.div_ceil(part);
     let size = |j: usize| part.min(rows - j * part);

@@ -17,7 +17,7 @@ from sklearn.utils.validation import (
 )
 
 from crake.api import ColumnType, ContextNotFoundError, Task, level_name
-from crake.client import CrakeClient, Session
+from crake.client import CrakeClient, Session, finite_floats
 from crake.tables import plain
 
 # pyarrow generates its compute functions at import, so type checkers can't see them.
@@ -95,10 +95,15 @@ class _CrakeEstimator(BaseEstimator):
         """`width` is how many numbers answer one row."""
         check_is_fitted(self)
         given = self._read(x, reset=False)
+        ready = finite_floats([values for _, values in given])
         rows = pa.table(
             {
-                field.name: _column(*named, field.type)
-                for field, named in zip(self._schema, given, strict=True)
+                field.name: named[1]
+                if is_ready and pa.types.is_float64(field.type)
+                else _column(*named, field.type)
+                for field, named, is_ready in zip(
+                    self._schema, given, ready, strict=True
+                )
             }
         )
         step = rows.num_rows * _REQUEST_BYTES // max(rows.nbytes, 1)

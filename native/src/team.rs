@@ -4,7 +4,9 @@
 //! Like Accelerate and OpenMP, none of this survives a `fork` without an `exec`.
 
 use crate::blas;
-use crate::ops::{MAX_ROWS, TOGETHER};
+use crate::ops::MAX_ROWS;
+#[cfg(target_arch = "aarch64")]
+use crate::ops::TOGETHER;
 use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex};
@@ -276,13 +278,7 @@ pub fn share_queries(
     }
     // Reading a pass's keys is worth a thread even for one row.
     let teams = threads.min((passes * rows / MIN_ROWS).max(passes)).max(1);
-    // Many threads finish closer together with smaller blocks, and few do better with the
-    // weights read less often.
-    let most = if teams > 4 { MAX_ROWS / 2 } else { MAX_ROWS };
-    let mut block = (passes * rows).div_ceil(teams).min(rows).min(most);
-    if block > TOGETHER {
-        block = block.next_multiple_of(TOGETHER);
-    }
+    let block = block_of_rows(teams, passes, rows);
     let blocks = rows.div_ceil(block);
     share(teams, passes * blocks, scratch(block), |j, scratch| {
         let first = j % blocks * block;
@@ -294,6 +290,38 @@ pub fn share_queries(
         };
         job(queries, scratch);
     });
+}
+
+/// Rows per block of `share_queries`.
+#[cfg(target_arch = "aarch64")]
+fn block_of_rows(teams: usize, passes: usize, rows: usize) -> usize {
+    // Many threads finish closer together with smaller blocks, and few do better with the
+    // weights read less often.
+    let most = if teams > 4 { MAX_ROWS / 2 } else { MAX_ROWS };
+    let block = (passes * rows).div_ceil(teams).min(rows).min(most);
+    if block > TOGETHER {
+        block.next_multiple_of(TOGETHER)
+    } else {
+        block
+    }
+}
+
+/// Rows per block of `share_queries`: those with which the busiest thread is done first, if
+/// all blocks take equally long. Whole multiples of `TOGETHER` left the last thread 4 of 256
+/// rows and the others 36, and all of them waited for a tenth block of 1,200 rows.
+#[cfg(target_arch = "x86_64")]
+fn block_of_rows(teams: usize, passes: usize, rows: usize) -> usize {
+    /// Reading the keys and weights takes a block about as long as so many rows do.
+    const READING: usize = 24;
+    let fewest = rows.div_ceil(MAX_ROWS);
+    // One of these gives every thread as many blocks as the others.
+    (fewest..fewest + teams)
+        .map(|blocks| rows.div_ceil(blocks))
+        .min_by_key(|block| {
+            let blocks = passes * rows.div_ceil(*block);
+            blocks.div_ceil(teams) * (block + READING)
+        })
+        .unwrap()
 }
 
 /// Some rows of one pass.
@@ -422,6 +450,22 @@ impl<P: Copy> Shared<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_get_even_blocks_of_rows() {
+        for (teams, passes, rows, block) in [
+            (8, 1, 256, 32),
+            (8, 1, 1024, 128),
+            (8, 1, 1200, 75),
+            (1, 1, 1, 1),
+            (8, 8, 100, 100),
+            (4, 1, 64, 16),
+        ] {
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(block_of_rows(teams, passes, rows), block);
+            assert!(block_of_rows(teams, passes, rows) <= MAX_ROWS, "{block}");
+        }
+    }
 
     #[test]
     fn a_crew_runs_every_job_of_every_round_once() {

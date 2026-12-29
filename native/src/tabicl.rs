@@ -23,7 +23,7 @@ use crate::blas::multiply;
 use crate::kernels::softmax_row;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::team::{Crew, Scratch, Shared, share};
+use crate::team::{Crew, Scratch, Shared, share, with_crew};
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
 use std::f32::consts::LOG2_E;
@@ -407,6 +407,19 @@ impl Net {
         }
 
         let n = passes.len() * rows;
+        if cfg!(target_arch = "x86_64") && threads > 1 && passes.len() == 1 {
+            // Every step's weights are megabytes that one thread waits for, not only the
+            // context.
+            let block = cache.block(0);
+            let helper = 2 * n * w + block.scratch(n, cache.rows);
+            with_crew(threads, helper, |crew| {
+                for layer in 0..self.layers {
+                    let context = cache.context(layer, passes[0]);
+                    cache.block(layer).run(states, n, context, crew, scratch);
+                }
+            });
+            return self.finish(passes, rows, states, out, scratch);
+        }
         for layer in 0..self.layers {
             let block = cache.block(layer);
             let mut scratch = scratch;
@@ -418,7 +431,19 @@ impl Net {
             }
             block.finish(states, read, n, scratch);
         }
+        self.finish(passes, rows, states, out, scratch);
+    }
 
+    /// The norm and head for the states [passes, rows, width] that the layers leave.
+    unsafe fn finish(
+        &self,
+        passes: &[usize],
+        rows: usize,
+        states: *const f32,
+        out: impl Fn(usize) -> *mut f32,
+        mut scratch: Scratch,
+    ) {
+        let (n, w) = (passes.len() * rows, (*self.output).width * self.readouts);
         let (h, up) = (scratch.take(n * w), scratch.take(2 * n * w));
         let (gain, bias) = (self.final_gain, self.final_bias);
         layer_norm(states, gain, bias, NORM_EPS, h, n, w);
@@ -625,6 +650,17 @@ impl Plan {
             return Self {
                 groups: threads,
                 block: rows.min(MAX_ROWS),
+            };
+        }
+        if cfg!(target_arch = "x86_64") {
+            // Without matrix units to wait for, larger blocks read the weights and the context
+            // less often: 32 rows each took half as long as 12. Fewer than 16 are slower than
+            // one block whose steps the threads share.
+            let jobs = if even { threads } else { 2 * threads };
+            let each = rows.div_ceil(jobs.div_ceil(passes)).clamp(16, MAX_ROWS);
+            return Self {
+                groups: passes,
+                block: rows.div_ceil(rows.div_ceil(each)),
             };
         }
         // Where passes do not divide the threads, smaller jobs leave fewer of them idle.

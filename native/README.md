@@ -6,8 +6,8 @@ The models' networks in Rust, in place of PyTorch's operations. Answers stay the
 | --- | --- | --- |
 | TabDPT | compiled | compiled |
 | Kumo-Tabular | compiled | compiled |
-| TabICL | PyTorch | PyTorch |
-| SurvivalPFN, CausalPFN | PyTorch | PyTorch |
+| TabICL | compiled | compiled |
+| SurvivalPFN, CausalPFN | compiled | compiled |
 
 They run on two platforms:
 
@@ -40,7 +40,20 @@ A Linux wheel is named after the newest glibc that its library asks for, so buil
 3. **Linear layers.** On an M4 or later, `affine` uses SME2 kernels too, and the blocks' weights are packed once, when the model loads, in panels of 64 columns (`ops::Weight`). Accelerate copies weights on every call. Up to 4 rows multiply one weight of each panel at a time, and more go 16 at a time as outer products.
 4. **Attention.** On an M4 or later, it uses the SME2 kernels in `sme.rs`. Up to 4 query rows, or heads that share their keys, read the context in the order it lies in. More rows keep the scores of 16 query rows as a panel, which the softmax then runs down. It runs down once and not twice where the lengths of the queries and keys show that no score can overflow, which takes keys of a known length, as Kumo's are. Other Apple CPUs use Accelerate.
 
-On x86 the first two hold as well. The products there are small kernels of our own, in `x86/blas.rs`: up to 6 rows by 2 vectors at a time with AVX2, or 12 by 2 with AVX-512. The [gemm](https://github.com/sarah-ek/gemm) crate was about as fast in a comparison under emulation, and would add some 25 crates to a library that has none. Attention takes as many query rows at once as keep their scores within 1 MiB. None of these choices has been measured on a real x86 CPU yet.
+On x86 the first two hold as well. The products there are small kernels of our own, in `x86/blas.rs`: up to 6 rows by 2 vectors at a time with AVX2, or 12 by 2 with AVX-512. The [gemm](https://github.com/sarah-ek/gemm) crate was about as fast in a comparison under emulation, and would add some 25 crates to a library that has none. Attention reads a large context some keys at a time, as many as keep the scores of all its query rows within 1 MiB. Rows that read all keys at once would each time fetch them from memory again: one predict of the small Kumo-Tabular reads some 490 MB of them for a context of 10,000 rows.
+
+These choices were measured on one CPU, a Xeon Gold 6438M with AVX-512 and 2 MiB of L2 cache per core. The small Kumo-Tabular with 14 features and 8 threads, in milliseconds:
+
+| Context rows | | PyTorch | compiled |
+| ---: | --- | ---: | ---: |
+| 1,000 | fit | 284 | 165 |
+| | 1 row | 7.8 | 1.6 |
+| | 256 rows | 61 | 43 |
+| 10,000 | fit | 8,600 | 3,677 |
+| | 1 row | 15.6 | 5.5 |
+| | 256 rows | 175 | 135 |
+
+These are calls of the model itself. The engine gives a single row at most 2 threads.
 
 ## Source
 

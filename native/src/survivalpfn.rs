@@ -6,7 +6,8 @@
 //! Rust; see THIRD_PARTY_NOTICES.md.
 
 use crate::ops::*;
-use crate::team::{Scratch, Shared, share, share_queries};
+use crate::tabdpt::{attend_shared, crew_size, linear_shared, share_rows};
+use crate::team::{Crew, Scratch, Shared, share, with_crew};
 
 /// Rows per job of a fit, as for TabDPT.
 const FIT_ROWS: usize = 32;
@@ -97,6 +98,7 @@ impl Net {
         x: *mut f32,
         n: usize,
         threads: usize,
+        crew: &Crew,
         mut scratch: Scratch,
     ) {
         let d = self.width;
@@ -105,18 +107,22 @@ impl Net {
         let read = scratch.take(n * d);
         let parts = scratch.take(n * 3 * d);
         rms_norm(x, w.attn_gain, self.eps, 1.0, h, n, d);
-        linear(h, w.q_proj, 0.0, parts, n, d, 3 * d);
+        linear_shared(h, w.q_proj, 0.0, parts, (n, d, 3 * d), crew, scratch);
         let factor = (context.sizes.rows as f32).log2() / 10.0;
         self.normalize_heads(parts, 3 * d, w.q_gain, factor, q, n);
         let scale = 1.0 / (context.sizes.channels as f32).sqrt();
         let no_gate = std::ptr::null();
-        attend(q, context, scale, no_gate, read, d, n, threads, scratch);
+        if crew.threads > 1 {
+            attend_shared(q, context, scale, no_gate, read, n, crew, scratch);
+        } else {
+            attend(q, context, scale, no_gate, read, d, n, threads, scratch);
+        }
         for r in 0..n {
             let ff = parts.add((3 * r + 1) * d);
             silu_times(ff.add(d), ff, h.add(r * d), d);
         }
         add(read, h, n * d);
-        linear(read, w.out_proj, 0.0, h, n, d, d);
+        linear_shared(read, w.out_proj, 0.0, h, (n, d, d), crew, scratch);
         rms_norm(h, w.out_gain, self.eps, 1.0, h, n, d);
         add(x, h, n * d);
     }
@@ -154,13 +160,16 @@ pub unsafe extern "C" fn survivalpfn_predict_rows(
 ) {
     let shared = Shared::new((net, cache, x));
     let scratch = |n| net.scratch(n, cache);
-    share_queries(threads, 1, rows, scratch, |some, scratch| {
+    share_rows(threads, 1, rows, scratch, |some, scratch| {
         let (net, cache, x) = shared.get();
         let x = x.add(some.first * net.width);
-        for i in 0..net.depth {
-            let context = net.context(cache, i);
-            net.run_layer(net.layer(i), context, x, some.rows, some.threads, scratch);
-        }
+        let (n, threads) = (some.rows, some.threads);
+        with_crew(crew_size(threads), net.scratch(n, cache), |crew| {
+            for i in 0..net.depth {
+                let context = net.context(cache, i);
+                net.run_layer(net.layer(i), context, x, n, threads, crew, scratch);
+            }
+        });
     });
 }
 
@@ -187,7 +196,7 @@ pub unsafe extern "C" fn survivalpfn_fit_rows(
         let x = x.add(first * net.width);
         if let Some(before) = layer.checked_sub(1) {
             let context = net.context(cache, before);
-            net.run_layer(net.layer(before), context, x, n, 1, scratch);
+            net.run_layer(net.layer(before), context, x, n, 1, &Crew::ALONE, scratch);
         }
         let to = net.context(cache, layer);
         net.store(net.layer(layer), to, x, first, n, scratch);

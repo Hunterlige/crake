@@ -8,8 +8,10 @@ use crate::blas::{In, Matrix, Out, multiply};
 #[cfg(target_arch = "aarch64")]
 use crate::kernels::*;
 #[cfg(target_arch = "x86_64")]
+use crate::kernels::{SAFE_SCORE, length, softmax_part, softmax_safe_part};
+#[cfg(target_arch = "x86_64")]
 pub use crate::kernels::{
-    gelu, layer_norm, rms_norm, rotate, silu_times, softmax_row, times_one_plus_tanh, transpose,
+    gelu, layer_norm, rms_norm, rotate, silu_times, times_one_plus_tanh, transpose,
 };
 #[cfg(target_arch = "aarch64")]
 use crate::sme;
@@ -200,6 +202,13 @@ pub unsafe fn affine_part(
         } else {
             sme::sme_affine(&mut product);
         }
+        return;
+    }
+    // Weights that are not packed have a panel of `COLUMNS`.
+    #[cfg(target_arch = "x86_64")]
+    if weight.panel != COLUMNS && outputs.is_multiple_of(COLUMNS) {
+        let (at, panel) = (weight.at, weight.panel);
+        crate::kernels::affine_panels(x, at, panel, bias, out, n, inputs, outputs);
         return;
     }
     for r in 0..n {
@@ -429,15 +438,15 @@ pub const TOGETHER: usize = 12;
 pub const MAX_ROWS: usize = 128usize.next_multiple_of(TOGETHER);
 
 /// Scores that stay within the L2 cache between their product, softmax and use: 1 MiB, the
-/// least that server CPUs with AVX-512 have. Not measured yet.
+/// least that server CPUs with AVX-512 have. Half of it was no faster on a Xeon with 2 MiB.
 #[cfg(target_arch = "x86_64")]
 const SCORES: usize = 1 << 18;
 
-/// How many of `n` query rows go together, to keep the scores of `rows` keys within that.
+/// Keys that `n` query rows score before their softmax, to stay within that. A multiple of the
+/// 256 that sums are made of, so that it does not change them.
 #[cfg(target_arch = "x86_64")]
-fn rows_in_cache(n: usize, rows: usize) -> usize {
-    let blocks = SCORES / (rows * TOGETHER).max(1);
-    n.min(blocks.max(1) * TOGETHER)
+fn keys_in_cache(n: usize) -> usize {
+    (SCORES / n.max(1) / 256).max(1) * 256
 }
 
 /// Pairs of a query and a key, over all heads, from which `attend` takes more than one thread:
@@ -447,7 +456,8 @@ const PAIRS_TO_SHARE: usize = 1 << 13;
 /// Floats that `attend` takes of its scratch.
 #[cfg(target_arch = "x86_64")]
 pub fn attend_scratch(n: usize, c: Sizes) -> usize {
-    rows_in_cache(n, c.rows) * c.rows
+    // Enough for fewer rows too, which take more keys at once. Then a copy of the queries.
+    (n * c.rows).min(SCORES.max(n * 256)) + n * c.channels
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -721,7 +731,6 @@ struct Head {
     out: Out,
     channels: usize,
     m: usize,
-    #[cfg_attr(target_arch = "x86_64", expect(dead_code))] // Its softmax reads twice so far.
     key_length: f32,
 }
 
@@ -758,6 +767,7 @@ unsafe fn longest(queries: *const f32, channels: usize) -> f32 {
     vmaxvq_f32(vmaxq_f32(vmaxq_f32(a, b), vmaxq_f32(c, d))).sqrt()
 }
 
+#[cfg(target_arch = "aarch64")]
 unsafe fn attend_by_row(
     h: &Head,
     scale: f32,
@@ -783,29 +793,85 @@ unsafe fn attend_by_row(
     }
 }
 
+/// Some keys at a time, so that all rows read them while they are in the cache. The scores
+/// of each part are relative to the largest so far, and a larger one scales down what the
+/// parts before it added up to.
 #[cfg(target_arch = "x86_64")]
 unsafe fn attend_in_cache(
     h: &Head,
     scale: f32,
     factor: &dyn Fn(usize) -> f32,
     n: usize,
-    scratch: Scratch,
+    mut scratch: Scratch,
 ) {
-    let few = rows_in_cache(n, h.m).max(1);
-    for first in (0..n).step_by(few) {
-        let part = Head {
-            q: Matrix {
-                at: h.q.at.add(first * h.q.step),
-                ..h.q
-            },
-            out: Matrix {
-                at: h.out.at.add(first * h.out.step),
-                ..h.out
-            },
-            ..*h
+    let (m, c) = (h.m, h.channels);
+    if m == 0 {
+        // As PyTorch has it. No product below would write anything.
+        for r in 0..n {
+            (0..c).for_each(|i| *h.out.at.add(r * h.out.step + i) = 0.0);
+        }
+        return;
+    }
+    let keys = keys_in_cache(n).min(m);
+    let scores = scratch.take(n * keys);
+    let mut q = h.q;
+    if keys < m {
+        // `out` may be `q`, as in `kumo_fit_rows`, and later parts still need the queries.
+        let own = scratch.take(n * c);
+        for r in 0..n {
+            std::ptr::copy_nonoverlapping(q.at.add(r * q.step), own.add(r * c), c);
+        }
+        q = dense(own.cast_const(), c);
+    }
+    // Not minus infinity, so that a part with only such scores leaves no NaN in the sums.
+    let mut tops = [f32::MIN; MAX_ROWS];
+    let mut sums = [0.0; MAX_ROWS];
+    // Without the pass for the largest score where none can be too large. Not where one is NaN.
+    let mut safe = [false; MAX_ROWS];
+    if h.key_length.is_finite() {
+        for r in 0..n {
+            let query = length(q.at.add(r * q.step), c);
+            safe[r] = query * scale.abs() * h.key_length < SAFE_SCORE;
+        }
+    }
+    for from in (0..m).step_by(keys) {
+        let some = keys.min(m - from);
+        let part = Matrix {
+            at: h.keys.add(from),
+            step: m,
         };
-        let n = few.min(n - first);
-        attend_by_row(&part, scale, &|r| factor(first + r), n, scratch);
+        multiply(scale, q, part, 0.0, dense(scores, some), (n, c, some), 1);
+        for r in 0..n {
+            if safe[r] {
+                sums[r] += softmax_safe_part(scores.add(r * some), some);
+                continue;
+            }
+            let before = tops[r];
+            let sum = softmax_part(scores.add(r * some), some, &mut tops[r]);
+            if from > 0 && tops[r] != before {
+                let by = (before - tops[r]).max(-100.0).exp2();
+                sums[r] *= by;
+                for i in 0..c {
+                    *h.out.at.add(r * h.out.step + i) *= by;
+                }
+            }
+            sums[r] += sum;
+        }
+        let (scores, values) = (
+            dense(scores.cast_const(), some),
+            dense(h.values.add(from * c), c),
+        );
+        let beta = if from == 0 { 0.0 } else { 1.0 };
+        multiply(1.0, scores, values, beta, h.out, (n, some, c), 1);
+    }
+    // The sums divide the few channels here, not every score.
+    for r in 0..n {
+        // Scores that are all minus infinity have no softmax.
+        let none = !safe[r] && tops[r] == f32::MIN;
+        let by = if none { f32::NAN } else { factor(r) / sums[r] };
+        for i in 0..c {
+            *h.out.at.add(r * h.out.step + i) *= by;
+        }
     }
 }
 
@@ -1208,6 +1274,8 @@ pub unsafe fn attend_own(
 pub mod tests {
     use super::*;
     use crate::team::Shared;
+    #[cfg(target_arch = "x86_64")]
+    use std::ptr::null;
 
     /// Numbers in -1..1.
     pub fn noise(seed: u64, n: usize) -> Vec<f32> {
@@ -1419,6 +1487,139 @@ pub mod tests {
         }
     }
 
+    /// Enough rows and keys that x86 reads the context in parts.
+    const LARGE: (usize, usize) = (100, 9000);
+
+    fn large_sizes() -> Sizes {
+        Sizes {
+            heads: 1,
+            stored_heads: 1,
+            channels: 16,
+            rows: LARGE.1,
+            key_length: f32::INFINITY,
+        }
+    }
+
+    #[test]
+    fn attention_is_exact_where_a_late_score_is_the_largest() {
+        let (n, m) = LARGE;
+        for most in [3.0, 90.0, 900.0] {
+            // One late key far above all others, then scores that rise from part to part.
+            for rising in [false, true] {
+                let (mut q, mut k) = (noise(1, n * 16), noise(2, m * 16));
+                k.iter_mut().for_each(|x| *x *= 0.1);
+                for j in 0..m {
+                    k[j] = match rising {
+                        true => j as f32 / m as f32,
+                        false => (j == m - 100) as u8 as f32,
+                    };
+                }
+                // Every third row scores the other way round, so its largest come first.
+                for r in 0..n {
+                    q[r * 16] = if r % 3 == 0 { -most } else { most };
+                }
+                let within = 2e-6 + 4e-7 * most;
+                let what = format!("{most} {rising}");
+                assert_attention(&q, &k, large_sizes(), within, &what);
+            }
+        }
+    }
+
+    /// As `kumo_fit_rows` does. On x86 all of these are read in parts.
+    #[test]
+    fn attention_may_replace_its_queries() {
+        for (n, m) in [LARGE, (MAX_ROWS, 1793), (MAX_ROWS, 4500), (33, 7937)] {
+            for key_length in [f32::INFINITY, 4.0] {
+                let sizes = Sizes {
+                    rows: m,
+                    key_length,
+                    ..large_sizes()
+                };
+                let (q, k, v) = (noise(1, n * 16), noise(2, m * 16), noise(3, m * 16));
+                let mut out = q.clone();
+                let at = Shared::new(out.as_mut_ptr());
+                let context = Shared::new(Context {
+                    keys: k.as_ptr(),
+                    values: v.as_ptr(),
+                    sizes,
+                });
+                share(1, 1, attend_scratch(n, sizes), |_, scratch| unsafe {
+                    let (at, context) = (at.get(), context.get());
+                    attend(at, context, 0.7, std::ptr::null(), at, 16, n, 1, scratch);
+                });
+                let expected = exact_attention(&q, &k, &v, 0.7, sizes);
+                assert_close(&out, &expected, 2e-6, &format!("{n} {m} in place"));
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn odd_scores_stay_in_their_row() {
+        let (n, m) = LARGE;
+        for key_length in [f32::INFINITY, 4.0] {
+            let sizes = Sizes {
+                key_length,
+                ..large_sizes()
+            };
+            let (mut q, mut k) = (noise(1, n * 16), noise(2, m * 16));
+            k[..m].fill(1.0);
+            k[..4096].fill(-1.0);
+            q[3 * 16 + 2] = f32::NAN;
+            q[5 * 16..6 * 16].fill(0.0);
+            q[5 * 16] = f32::MAX;
+            let v = noise(3, k.len());
+            let run = |q: &[f32], k: &[f32], sizes: Sizes| {
+                let mut out = vec![5.0; q.len()];
+                let at = Shared::new(out.as_mut_ptr());
+                let context = Shared::new(Context {
+                    keys: k.as_ptr(),
+                    values: v.as_ptr(),
+                    sizes,
+                });
+                share(1, 1, attend_scratch(n, sizes), |_, scratch| unsafe {
+                    let context = context.get();
+                    attend(
+                        q.as_ptr(),
+                        context,
+                        4.0,
+                        null(),
+                        at.get(),
+                        16,
+                        n,
+                        1,
+                        scratch,
+                    );
+                });
+                out
+            };
+            let out = run(&q, &k, sizes);
+            for (r, row) in out.chunks(16).enumerate() {
+                let nan = row.iter().all(|x| x.is_nan());
+                let finite = row.iter().all(|x| x.is_finite());
+                // Row 5's largest scores are infinite, which has no softmax either.
+                assert!(if r == 3 || r == 5 { nan } else { finite }, "{r}: {row:?}");
+            }
+            // Minus infinity in the first part, 0 in the others: the mean of their values.
+            k[..m].fill(0.0);
+            k[..4096].fill(-1.0);
+            let out = run(&q, &k, sizes);
+            for x in 0..16 {
+                let rest = (4096..m).map(|j| v[j * 16 + x] as f64);
+                let mean = rest.sum::<f64>() / (m - 4096) as f64;
+                assert!((out[5 * 16 + x] as f64 - mean).abs() < 1e-6);
+            }
+            // Minus infinity everywhere.
+            k[..m].fill(-1.0);
+            let out = run(&q, &k, sizes);
+            assert!(out[5 * 16..6 * 16].iter().all(|x| x.is_nan()));
+            assert!(out[..16].iter().all(|x| x.is_finite()));
+            // Nothing to attend to.
+            let out = run(&q, &[], Sizes { rows: 0, ..sizes });
+            assert!(out.iter().all(|&x| x == 0.0));
+        }
+    }
+
     #[test]
     fn keys_and_values_are_stored_by_head() {
         let sizes = Sizes {
@@ -1451,7 +1652,15 @@ pub mod tests {
     #[test]
     fn affine_equals_plain_sums_in_every_layout() {
         let value = |i: usize| (i * 7919 % 1009) as f32 / 1009.0 - 0.5;
-        for (inputs, outputs) in [(16, 10), (32, 64), (64, 32), (80, 128), (128, 199)] {
+        let sizes = [
+            (16, 10),
+            (32, 64),
+            (64, 32),
+            (80, 128),
+            (128, 199),
+            (160, 192),
+        ];
+        for (inputs, outputs) in sizes {
             let weight: Vec<f32> = (0..inputs * outputs).map(value).collect();
             let bias: Vec<f32> = (0..outputs).map(|i| value(i + 5)).collect();
             let mut panels = weight.clone();

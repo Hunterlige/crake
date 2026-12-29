@@ -88,17 +88,59 @@ unsafe fn power<V: Vector>(x: V, top: V) -> V {
     exp2(x.sub(top).max(V::splat(-100.0)))
 }
 
+#[inline(always)]
+unsafe fn share<V: Vector, const SAFE: bool>(x: V, top: V) -> V {
+    if SAFE { exp2(x) } else { power(x, top) }
+}
+
 dispatch! {
-    /// Softmax of one row of base-2 scores, up to the division: each becomes 2^(score - the
-    /// largest). Returns their sum.
-    pub fn softmax_row(s: *mut f32, n: usize) -> f32 = softmax_row_with;
+    /// Softmax of some of a row's base-2 scores, up to the division: each becomes
+    /// 2^(score - top), `top` being the largest so far, which this raises to the largest here
+    /// if that is larger. Returns their sum.
+    pub fn softmax_part(s: *mut f32, n: usize, top: &mut f32) -> f32 = softmax_part_with;
+}
+
+/// Base-2 scores within this of 0 need no largest one: 2^score, a sum of any number of them
+/// and its products with values are far from the ends of float32's range, 2^-126 and 2^128.
+pub const SAFE_SCORE: f32 = 60.0;
+
+dispatch! {
+    /// `softmax_part` for scores within `SAFE_SCORE` of 0: each becomes 2^score. That reads
+    /// them once and not twice, and the shares are the same after the division.
+    pub fn softmax_safe_part(s: *mut f32, n: usize) -> f32 = softmax_safe_part_with;
 }
 
 #[inline(always)]
-unsafe fn softmax_row_with<V: Vector>(s: *mut f32, n: usize) -> f32 {
+unsafe fn softmax_safe_part_with<V: Vector>(s: *mut f32, n: usize) -> f32 {
+    powers::<V, true>(s, n, V::splat(0.0))
+}
+
+dispatch! {
+    /// The length of a vector. Times the length of a key, it is the most that their product can
+    /// be, by the Cauchy-Schwarz inequality. NaN if a number is.
+    pub fn length(x: *const f32, n: usize) -> f32 = length_with;
+}
+
+#[inline(always)]
+unsafe fn length_with<V: Vector>(x: *const f32, n: usize) -> f32 {
+    let mut squares = V::splat(0.0);
+    for i in (0..n).step_by(V::LANES) {
+        let v = V::load_up_to(x.add(i), V::LANES.min(n - i));
+        squares = squares.add_product(v, v);
+    }
+    squares.sum().sqrt()
+}
+
+/// `softmax_part` of a whole row.
+pub unsafe fn softmax_row(s: *mut f32, n: usize) -> f32 {
+    softmax_part(s, n, &mut { f32::NEG_INFINITY })
+}
+
+#[inline(always)]
+unsafe fn softmax_part_with<V: Vector>(s: *mut f32, n: usize, largest: &mut f32) -> f32 {
     let blocks = n / (4 * V::LANES) * (4 * V::LANES);
     let full = n / V::LANES * V::LANES;
-    let mut tops = [V::splat(f32::NEG_INFINITY); 4];
+    let mut tops = [V::splat(*largest); 4];
     for i in (0..blocks).step_by(4 * V::LANES) {
         for j in 0..4 {
             tops[j] = tops[j].max(V::load(s.add(i + j * V::LANES)));
@@ -111,23 +153,32 @@ unsafe fn softmax_row_with<V: Vector>(s: *mut f32, n: usize) -> f32 {
         tops[1] = tops[1].max(V::load_part(s.add(full), n - full, tops[1]));
     }
     let top = tops[0].max(tops[1]).max(tops[2].max(tops[3]));
-    let top = V::splat(top.largest());
+    *largest = top.largest();
+    powers::<V, false>(s, n, V::splat(*largest))
+}
+
+/// Replaces the scores by their powers of 2, relative to `top` unless they are safe without.
+/// Returns their sum.
+#[inline(always)]
+unsafe fn powers<V: Vector, const SAFE: bool>(s: *mut f32, n: usize, top: V) -> f32 {
+    let blocks = n / (4 * V::LANES) * (4 * V::LANES);
+    let full = n / V::LANES * V::LANES;
     let mut sums = [V::splat(0.0); 4];
     for i in (0..blocks).step_by(4 * V::LANES) {
         for j in 0..4 {
             let at = s.add(i + j * V::LANES);
-            let e = power(V::load(at), top);
+            let e = share::<V, SAFE>(V::load(at), top);
             e.store(at);
             sums[j] = sums[j].add(e);
         }
     }
     for i in (blocks..full).step_by(V::LANES) {
-        let e = power(V::load(s.add(i)), top);
+        let e = share::<V, SAFE>(V::load(s.add(i)), top);
         e.store(s.add(i));
         sums[0] = sums[0].add(e);
     }
     if full < n {
-        let e = power(V::load_part(s.add(full), n - full, top), top);
+        let e = share::<V, SAFE>(V::load_part(s.add(full), n - full, top), top);
         e.store_part(s.add(full), n - full);
         sums[1] = sums[1].add(e.first(n - full));
     }
@@ -365,12 +416,130 @@ unsafe fn sincos_with<V: Vector>(sines: *mut f32, cosines: *mut f32, x: *const f
     }
 }
 
+/// Columns of a packed weight's panel, as `ops::COLUMNS`.
+const PANEL: usize = 64;
+/// Inputs summed before their sum joins the output's: their part of a panel is 32 KiB, which
+/// stays in the L1 cache while all rows read it.
+const PANEL_INPUTS: usize = 128;
+
+dispatch! {
+    /// out [n, outputs] = x [n, inputs] * weight + bias, for a weight whose panels of 64
+    /// columns lie one after another, `panel` floats apart. `outputs` is a multiple of 64.
+    pub fn affine_panels(
+        x: *const f32,
+        weight: *const f32,
+        panel: usize,
+        bias: *const f32,
+        out: Out,
+        n: usize,
+        inputs: usize,
+        outputs: usize,
+    ) = affine_panels_with;
+}
+
+#[inline(always)]
+unsafe fn affine_panels_with<V: Vector>(
+    x: *const f32,
+    weight: *const f32,
+    panel: usize,
+    bias: *const f32,
+    out: Out,
+    n: usize,
+    inputs: usize,
+    outputs: usize,
+) {
+    debug_assert!(outputs.is_multiple_of(PANEL));
+    // Six rows of a whole panel with AVX-512, or of a quarter with AVX2, fill the registers.
+    // Next to 12 rows of half a panel, that loads fewer numbers per product.
+    let (tiles, step) = (n.div_ceil(6), out.step);
+    // One or two rows need more columns to fill the CPU's pipelines.
+    let widest = match n {
+        1 => 8,
+        2 => 4,
+        _ => V::LANES / 4,
+    };
+    let mut j = 0;
+    while j < outputs {
+        let across = widest.min((outputs - j) / V::LANES);
+        let (bias, out) = (bias.add(j), out.at.add(j));
+        // The parts of a panel follow each other in memory, which is where they come from for
+        // a few rows.
+        for start in (0..inputs).step_by(PANEL_INPUTS) {
+            let some = PANEL_INPUTS.min(inputs - start);
+            let b = weight.add(j / PANEL * panel + start * PANEL + j % PANEL);
+            for t in 0..tiles {
+                let (first, end) = (t * n / tiles, (t + 1) * n / tiles);
+                let x = x.add(first * inputs + start);
+                let out = Out {
+                    at: out.add(first * step),
+                    step,
+                };
+                let (at, step) = if start == 0 {
+                    (bias, 0)
+                } else {
+                    (out.at.cast_const(), step)
+                };
+                let before = In { at, step };
+                macro_rules! pick {
+                    ($($r:literal $w:literal)*) => {
+                        match (end - first, across) {
+                            $(($r, $w) => {
+                                panel_tile::<V, $r, $w>(x, inputs, b, panel, before, out, some)
+                            })*
+                            _ => unreachable!(),
+                        }
+                    };
+                }
+                pick!(1 8 1 4 2 4 3 2 4 2 5 2 6 2 3 4 4 4 5 4 6 4);
+            }
+        }
+        j += across * V::LANES;
+    }
+}
+
+/// R rows by W vectors, which may reach into the next panel.
+#[inline(always)]
+unsafe fn panel_tile<V: Vector, const R: usize, const W: usize>(
+    x: *const f32,
+    x_step: usize,
+    b: *const f32,
+    panel: usize,
+    before: In,
+    out: Out,
+    inputs: usize,
+) {
+    let mut sums = [[V::splat(0.0); W]; R];
+    for i in 0..inputs {
+        let mut from = [V::splat(0.0); W];
+        for w in 0..W {
+            let at = w * V::LANES;
+            from[w] = V::load(b.add(i * PANEL + at / PANEL * panel + at % PANEL));
+        }
+        for r in 0..R {
+            let x = V::splat(*x.add(r * x_step + i));
+            for w in 0..W {
+                sums[r][w] = sums[r][w].add_product(x, from[w]);
+            }
+        }
+    }
+    // As in `blas.rs`, the copy lets the sums stay in registers above.
+    let sums = std::hint::black_box(sums);
+    for r in 0..R {
+        for w in 0..W {
+            let y = V::load(before.at.add(r * before.step + w * V::LANES));
+            y.add(sums[r][w])
+                .store(out.at.add(r * out.step + w * V::LANES));
+        }
+    }
+}
+
 /// `out`'s row j is x's column j, for x [n, m].
 #[target_feature(enable = "avx2")]
 pub unsafe fn transpose(x: In, out: Out, n: usize, m: usize) {
     let (n8, m8) = (n / 8 * 8, m / 8 * 8);
-    for i in (0..n8).step_by(8) {
-        for j in (0..m8).step_by(8) {
+    // Along the rows of `out`, which are far apart and rarely in the cache.
+    for j in (0..m8).step_by(8) {
+        for i in (0..n8).step_by(8) {
             let mut v = [_mm256_setzero_ps(); 8];
             for r in 0..8 {
                 v[r] = _mm256_loadu_ps(x.at.add((i + r) * x.step + j));
@@ -396,8 +565,8 @@ pub unsafe fn transpose(x: In, out: Out, n: usize, m: usize) {
                 _mm256_storeu_ps(out.at.add((j + r + 4) * out.step + i), high);
             }
         }
-        transpose_slowly(x, out, i..i + 8, m8..m);
     }
+    transpose_slowly(x, out, 0..n8, m8..m);
     transpose_slowly(x, out, n8..n, 0..m);
 }
 
