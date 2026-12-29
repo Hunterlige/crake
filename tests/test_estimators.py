@@ -23,6 +23,7 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.model_selection import cross_val_score
 from sklearn.utils.estimator_checks import parametrize_with_checks
 
+from crake import client as client_module
 from crake.api import (
     ClassificationResult,
     ColumnType,
@@ -37,7 +38,7 @@ from crake.api import (
 from crake.client import API_KEY_ENV, BASE_URL_ENV, CrakeClient, Session
 from crake.engine import LocalEngine
 from crake.estimators import CrakeClassifier, CrakeRegressor
-from crake.server import create_app
+from crake.server import _config, create_app
 from crake.tables import FeatureEncoder, classes_and_codes, floats
 
 LEVELS = np.linspace(0.05, 0.95, 19)
@@ -577,6 +578,30 @@ def test_a_server_that_is_not_there_is_named():
     address = f"http://127.0.0.1:{port}"
     with pytest.raises(CrakeError, match=f"no server answers at {address}"):
         CrakeClient(address).models()
+
+
+def test_idle_connections_are_dropped_before_the_server_closes_them(
+    forest, monkeypatch
+):
+    app = create_app(LocalEngine([forest]))
+    closes_after = _config(app, "127.0.0.1", 0).timeout_keep_alive
+    assert client_module._IDLE_SECONDS < closes_after
+
+    connect, opened = socket.create_connection, []
+
+    def counted(*args: Any, **kwargs: Any) -> socket.socket:
+        opened.append(args)
+        return connect(*args, **kwargs)
+
+    monkeypatch.setattr(socket, "create_connection", counted)
+    for idle_seconds, connections in ((60.0, 1), (0.01, 2)):
+        monkeypatch.setattr(client_module, "_IDLE_SECONDS", idle_seconds)
+        opened.clear()
+        client = CrakeClient()
+        client.models()
+        time.sleep(0.05)
+        client.models()
+        assert len(opened) == connections
 
 
 def test_unknown_errors_name_the_request():

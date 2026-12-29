@@ -32,6 +32,9 @@ _ERRORS = {
     )
 }
 _RELEASE_TIMEOUT_SECONDS = 2.0
+# Less than the 5 s after which uvicorn closes an idle connection. httpx also waits 5 s by
+# default, and a request sent just as the server closes its connection fails.
+_IDLE_SECONDS = 4.0
 _MAX_ANSWER_BYTES = 256 << 20
 _MAX_MESSAGE_CHARACTERS = 2000
 _FLOAT64 = pa.float64()
@@ -88,7 +91,15 @@ class CrakeClient:
         if key:
             headers["Authorization"] = f"Bearer {key}"
         return httpx.Client(
-            base_url=self.base_url, timeout=self.timeout_seconds, headers=headers
+            base_url=self.base_url,
+            timeout=self.timeout_seconds,
+            headers=headers,
+            # The other two are httpx's defaults, which it drops once one is given.
+            limits=httpx.Limits(
+                max_connections=100,
+                max_keepalive_connections=20,
+                keepalive_expiry=_IDLE_SECONDS,
+            ),
         )
 
     def __repr__(self) -> str:
