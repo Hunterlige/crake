@@ -20,7 +20,11 @@ import torch.nn.functional as F
 from sklearn import config_context
 from tabpfn import ModelSpecs, TabPFNClassifier, TabPFNRegressor
 from tabpfn.architectures.shared.bar_distribution import FullSupportBarDistribution
-from tabpfn.architectures.tabpfn_v3_5 import TabPFNV3p5Cache
+from tabpfn.architectures.tabpfn_v3_5 import (
+    TabPFNV3p5Cache,
+    TabPFNV3p5Config,
+    get_cache_size,
+)
 from tabpfn.base import initialize_tabpfn_model
 from tabpfn.errors import TabPFNUserError
 from tabpfn.inference import InferenceEngineExplicitKVCache
@@ -120,6 +124,28 @@ class TabPFNBackend:
             ),
             max_context_rows=min(config.MAX_CPU_SAMPLES, config.MAX_NUMBER_OF_SAMPLES),
             max_features=config.MAX_NUMBER_OF_FEATURES,
+        )
+
+    def least_nbytes(self, spec: ContextSpec) -> int:
+        config = self._specs.architecture_config
+        assert isinstance(config, TabPFNV3p5Config)
+        # Estimators that draw rows hold fewer, and a constant value needs no network.
+        if self._specs.inference_config.SUBSAMPLE_SAMPLES is not None:
+            return 0
+        classes = spec.task is Task.CLASSIFICATION
+        if not classes:
+            y = floats(spec.target, spec.rows.column(spec.target))
+            if (y == y[0]).all():
+                return 0
+        return (spec.num_estimators or self.info.default_num_estimators) * (
+            get_cache_size(
+                n_train=spec.rows.num_rows,
+                n_features=0,  # The package drops some columns and adds others.
+                model_config=config,
+                task_type="multiclass" if classes else "regression",
+                base_dtype=torch.float32,
+                kv_cache_precision="auto",
+            )
         )
 
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> FittedTabPFN:

@@ -27,7 +27,7 @@ Please include the version (`crake --version`), what an attacker can do, and the
 
 ## What it does not defend against
 
-- **Memory is estimated, not enforced.** Run the server with a memory limit of the operating system or container. A context that would be too large to keep is refused before its fit for Kumo-Tabular, TabICL and TabDPT, and only afterwards for the other models. What a fit needs while it runs is not limited, so one within the model's limits can still ask for more than the machine has.
+- **Memory is estimated, not enforced.** Run the server with a memory limit of the operating system or container. A context that would be too large to keep is refused before its fit for Kumo-Tabular, TabICL, TabDPT and TabPFN, and only afterwards for the other models. What a fit needs while it runs is not limited, so one within the model's limits can still ask for more than the machine has.
 - **Compute is shared.** Fits take turns between namespaces, but one that has started runs to its end. A tenant can slow the others, or use up the memory for requests and contexts so that they get a 503. There are no quotas per tenant.
 - **Load is visible.** From its own waiting times and 503s, a tenant can tell that others are busy, though not with what.
 - **Connections.** Any number may be open, and one that never completes its headers is not closed.

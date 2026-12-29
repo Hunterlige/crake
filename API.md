@@ -225,7 +225,7 @@ On a session 404, NVIDIA's client can create the session again and retry once, s
 
 ## Open
 
-1. **Memory.** For Kumo-Tabular, TabICL and TabDPT, a context that can't fit into the memory for contexts is refused before its fit. The other models' sizes are known only once a fit has run. What a fit needs besides, while it runs, has no limit: for Kumo-Tabular with hundreds of features it can be several times the context. The HTTP server limits what all requests need together, by an estimate; the engine API does not.
+1. **Memory.** For Kumo-Tabular, TabICL, TabDPT and TabPFN, a context that can't fit into the memory for contexts is refused before its fit. The other models' sizes are known only once a fit has run. What a fit needs besides, while it runs, has no limit: for Kumo-Tabular with hundreds of features it can be several times the context. The HTTP server limits what all requests need together, by an estimate; the engine API does not.
 2. **NIM details not published.** NVIDIA's public reference covers only `/v1/predictions` for Kumo Tabular. The session bodies are read from what its client sends and accepts (`structured-data-models-client` at `8a14594`). The member names of `arrow_ipc` (`transport`, `data`, `part`, and the part `request`) are our guess. Nothing has been run against a NIM.
 3. **Default `num_estimators`.** It is the default of the library each model's answers match, so models differ: 1 for Kumo-Tabular and TabICL, from `sdm`, 8 for TabDPT and TabPFN. The authors' own `tabicl` package uses 8 for TabICL.
 4. **Unordered categories.** Models get them as ordinal codes. SurvivalPFN's authors one-hot encode them in their benchmark; how much that matters here has not been measured.

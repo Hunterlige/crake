@@ -39,6 +39,7 @@ from crake.api import (
     Task,
     TooLargeError,
 )
+from crake.backend import Foresees
 from crake.models import tabpfn as backend_module
 from crake.models.tabpfn import FittedTabPFN, TabPFNBackend, load
 
@@ -544,6 +545,24 @@ def test_nbytes_and_no_labeled_rows(backend: TabPFNBackend, task: Task):
     print(task, "nbytes", fitted.nbytes, "independent", sum(held.values()), "kv", kv)
     assert kv < fitted.nbytes
     assert fitted.nbytes == pytest.approx(sum(held.values()), rel=0.02)
+
+
+@TASKS
+def test_a_context_holds_at_least_what_was_foreseen(backend: TabPFNBackend, task: Task):
+    assert isinstance(backend, Foresees)
+    for num_estimators in (None, 1, 3):
+        least, held = [], []
+        for rows in (120, 240):
+            table = make_table(rows, seed=1)
+            spec = make_spec(task, table, num_estimators=num_estimators)
+            least.append(backend.least_nbytes(spec))
+            held.append(backend.fit(spec, nothing).nbytes)
+        assert 0 < least[0] <= held[0]
+        # It leaves out the columns, whose ranks grow with the rows too.
+        assert 0 < least[1] - least[0] <= held[1] - held[0]
+    constant = make_table(ROWS, seed=1).assign(label="low", value=2.5)
+    spec = make_spec(task, constant)
+    assert backend.least_nbytes(spec) <= backend.fit(spec, nothing).nbytes
 
 
 def engine_parameters(backend: TabPFNBackend) -> list[torch.Tensor]:
