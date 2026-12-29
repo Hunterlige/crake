@@ -83,7 +83,8 @@ jobs:
       - name: Test the compiled loops as installed from the wheel
         run: |
           uv sync --locked --no-install-project
-          uv pip install --no-deps dist/crake-*-py3-none-manylinux_2_*_x86_64.whl
+          # Named, since `uv pip` would install into $UV_PYTHON.
+          uv pip install --python .venv --no-deps dist/crake-*-py3-none-manylinux_2_*_x86_64.whl
           cd "$RUNNER_TEMP" # Where `crake` is the installed one and not the checkout.
           "$GITHUB_WORKSPACE/.venv/bin/python" -c "from crake import native; assert native.library()"
           "$GITHUB_WORKSPACE/.venv/bin/python" -m pytest -m "not weights" "$GITHUB_WORKSPACE"/tests/test_native*.py
