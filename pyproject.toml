@@ -26,19 +26,20 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Typing :: Typed",
 ]
+# The minimums are versions that the tests passed with, on Python 3.13.
 dependencies = [
-    "httptools",
-    "httpx",
-    "huggingface-hub",
-    "numpy",
-    "pyarrow",
-    "python-multipart",
-    "safetensors",
+    "httptools>=0.6.4",
+    "httpx>=0.28",
+    "huggingface-hub>=0.31",
+    "numpy>=2.2",
+    "pyarrow>=20",
+    "python-multipart>=0.0.20",
+    "safetensors>=0.5.3",
     "scikit-learn>=1.6",
-    "starlette",
+    "starlette>=0.46",
     "torch>=2.7",
-    "uvicorn",
-    "uvloop; sys_platform != 'win32'",
+    "uvicorn>=0.34",
+    "uvloop>=0.21; sys_platform != 'win32'",
 ]
 
 [project.scripts]

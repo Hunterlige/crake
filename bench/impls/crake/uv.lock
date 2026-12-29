@@ -96,20 +96,20 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "httptools" },
-    { name = "httpx" },
-    { name = "huggingface-hub" },
-    { name = "numpy" },
-    { name = "pyarrow" },
-    { name = "python-multipart" },
-    { name = "safetensors" },
+    { name = "httptools", specifier = ">=0.6.4" },
+    { name = "httpx", specifier = ">=0.28" },
+    { name = "huggingface-hub", specifier = ">=0.31" },
+    { name = "numpy", specifier = ">=2.2" },
+    { name = "pyarrow", specifier = ">=20" },
+    { name = "python-multipart", specifier = ">=0.0.20" },
+    { name = "safetensors", specifier = ">=0.5.3" },
     { name = "scikit-learn", specifier = ">=1.6" },
-    { name = "starlette" },
+    { name = "starlette", specifier = ">=0.46" },
     { name = "tabpfn", marker = "extra == 'tabpfn'", specifier = ">=10.5,<10.6" },
     { name = "torch", marker = "sys_platform != 'linux'", specifier = ">=2.7" },
     { name = "torch", marker = "sys_platform == 'linux'", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cpu" },
-    { name = "uvicorn" },
-    { name = "uvloop", marker = "sys_platform != 'win32'" },
+    { name = "uvicorn", specifier = ">=0.34" },
+    { name = "uvloop", marker = "sys_platform != 'win32'", specifier = ">=0.21" },
 ]
 provides-extras = ["tabpfn"]
 
