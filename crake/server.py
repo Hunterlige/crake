@@ -466,24 +466,35 @@ def _read_table(
         columns = _columns_of_arrow(arrow, types, where, body)
     else:
         raise InvalidRequestError(f"{where}.format must be arrays or arrow_ipc")
-    _refuse_infinity(columns, where)
-    return pa.table(columns).combine_chunks()
+    read = pa.Table.from_arrays([*columns.values()], names=[*columns]).combine_chunks()
+    _refuse_infinity(read, where)
+    return read
 
 
-def _refuse_infinity(columns: Mapping[str, pa.ChunkedArray], where: str) -> None:
+def _refuse_infinity(table: pa.Table, where: str) -> None:
+    kinds = table.schema.types
     for dtype_name in ("float32", "float64"):
         dtype = _DTYPES[dtype_name]
-        same = {n: c for n, c in columns.items() if c.type == dtype}
+        same = [i for i, kind in enumerate(kinds) if kind == dtype]
+        if not same or not table.num_rows:
+            continue
+        floats = table if len(same) == len(kinds) else table.select(same)
         # All columns as one, since each call costs more than checking a short column.
-        chunks = [chunk for column in same.values() for chunk in column.chunks]
-        if not chunks:
-            continue
-        if sum(map(len, chunks)) <= _CELLS_PER_STEP:
-            # One array of few cells is quicker to make than to check many.
-            chunks = [pa.concat_arrays(chunks)]
-        if not pc.any(pc.is_inf(pa.chunked_array(chunks, dtype))).as_py():
-            continue
-        name = next(n for n, c in same.items() if pc.any(pc.is_inf(c)).as_py())
+        if floats.num_rows * len(same) <= _CELLS_PER_STEP:
+            # One matrix of few cells is quicker to make than to gather their columns.
+            [batch] = floats.to_batches()
+            cells = batch.to_tensor(null_to_nan=True).to_numpy()
+            if not np.isinf(cells).any():
+                continue
+        else:
+            chunks = [chunk for column in floats.columns for chunk in column.chunks]
+            if not pc.any(pc.is_inf(pa.chunked_array(chunks, dtype))).as_py():
+                continue
+        name = next(
+            name
+            for name, column in zip(floats.column_names, floats.columns)
+            if pc.any(pc.is_inf(column)).as_py()
+        )
         raise InvalidRequestError(
             f"column {name!r} of {where} holds a number that is infinite "
             f"or too large for {dtype_name}"
@@ -553,7 +564,9 @@ def _cells_to_arrow(
 def _columns_of_arrow(
     table: pa.Table, types: Mapping[str, pa.DataType], where: str, body: _Body
 ) -> dict[str, pa.ChunkedArray]:
-    table = table.select([name for name in table.column_names if name in types])
+    names = table.schema.names
+    if any(name not in types for name in names):
+        table = table.select([name for name in names if name in types])
     for field in table.schema:
         # Before any computation. A string_view may hold junk under a null, which
         # passes validation and which Arrow's casts then follow out of the buffers.
@@ -579,8 +592,8 @@ def _columns_of_arrow(
         raise InvalidRequestError(f"{where} is not valid Arrow: {e}") from None
     body.take(_check_size(table, types, where, body.max_table_bytes))
     return {
-        name: _cast(name, table.column(name), types[name], where)
-        for name in table.column_names
+        name: _cast(name, column, types[name], where)
+        for name, column in zip(table.schema.names, table.columns, strict=True)
     }
 
 
@@ -624,9 +637,8 @@ def _check_buffers(
         table.validate()  # Quick, and enough to add up the sizes safely.
     except (pa.ArrowException, ValueError) as e:
         raise InvalidRequestError(f"{where} is not valid Arrow: {e}") from None
-    if sum(chunk.nbytes for column in table.columns for chunk in column.chunks) > (
-        _MAX_SHARING * max_bytes
-    ):
+    # It counts what columns or batches share once for each of them.
+    if table.nbytes > _MAX_SHARING * max_bytes:
         raise TooLargeError(
             f"{where} repeats its buffers too often; send fewer record batches"
         )
@@ -651,8 +663,10 @@ def _check_size(
     Dictionaries and null columns can stand for far more than they take to send.
     """
     size = _plain_bytes(table, types)
-    for column in table.columns:
-        for chunk in column.chunks:
+    for i, kind in enumerate(table.schema.types):
+        if not _is_text(kind) and not pa.types.is_dictionary(kind):
+            continue  # Asking pyarrow for each column's chunks would take longer.
+        for chunk in table.column(i).chunks:
             size += _text_bytes(chunk)
             if size > max_bytes:
                 raise _too_large(where, max_bytes)
@@ -1134,7 +1148,8 @@ def _read_query(body: _Body, session: _Session) -> _Query:
     size += min(rows.num_rows, DEFAULT_MAX_QUERY_ROWS) * _result_row_bytes(session)
     body.take(size)
     return _Query(
-        rows=rows.select([*layout.features]),
+        # Without a key there is nothing to leave out, and the engine orders the columns.
+        rows=rows.select([*layout.features]) if layout.key else rows,
         keys=rows.select([*layout.key]) if layout.key else None,
         output=output,
         request_id=request_id or str(uuid.uuid4()),

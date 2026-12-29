@@ -713,14 +713,19 @@ def test_infinite_numbers_are_refused(half, dtype, value):
     assert "'x'" in detail and half in detail
 
 
+# Few cells and many are checked in different ways.
+@pytest.mark.parametrize("count", [2, server._CELLS_PER_STEP])
 @pytest.mark.parametrize("value", [np.inf, 1e300])
-def test_infinite_numbers_in_arrow_are_refused(value):
+def test_infinite_numbers_in_arrow_are_refused(value, count):
     payload = numeric(
         "regression", schema__instance_table__columns__x={"dtype": "float32"}
     )
     # The second and third columns are float64, which holds 1e300.
     for name, bad in (("x", value), ("flag", np.inf), ("y", np.inf)):
-        rows = {n: [1.0, bad if n == name else 0.0] for n in ("x", "flag", "y")}
+        rows = {
+            n: [None] * (count - 1) + [bad if n == name else 0.0]
+            for n in ("x", "flag", "y")
+        }
         payload["context"]["instance_table"] = base64_table(ipc(pa.table(rows)))
         response = post(FakeEngine(regression()), payload)
         assert f"'{name}'" in check_problem(response, 422, "INVALID_REQUEST")
