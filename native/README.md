@@ -29,7 +29,7 @@ cargo test --release --manifest-path native/Cargo.toml
 uv run --no-sync python native/bench.py     # PyTorch against compiled for Kumo-Tabular, some minutes
 ```
 
-`build_crake.py` is the package's build backend: uv_build, which packs only Python, plus a `cargo build`. maturin would do the same, but it needs Rust on every machine that installs Crake from source, and wants cffi or PyO3 to load the library. Here a machine without Rust, or with one older than 1.89, gets the package without the loops.
+`build_crake.py` is the package's build backend: uv_build, which packs only Python, plus a `cargo build`. maturin would do the same, but it needs Rust on every machine that installs Crake from source, and wants cffi or PyO3 to load the library. Here a machine without Rust or a C linker, or with a Rust older than 1.89, gets the package without the loops.
 
 A Linux wheel is named after the newest glibc that its library asks for, so build it on an old system to support others. The release does so in the `manylinux_2_28` container, as PyTorch's wheels do.
 

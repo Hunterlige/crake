@@ -1,6 +1,7 @@
 import importlib
 import logging
 import os
+import subprocess
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -192,6 +193,27 @@ def test_the_package_builds_without_a_library_elsewhere(
     build_crake.LIBRARY.write_bytes(b"built elsewhere")
     assert not build_crake.build_library()
     assert os.listdir(tmp_path) == []
+
+
+@pytest.mark.parametrize("linker", [None, "/usr/bin/cc"])
+def test_a_failed_build_is_forgiven_only_without_a_linker(
+    build_crake, monkeypatch, capsys, linker
+):
+    found = {"cargo": "cargo", "cc": linker}
+    monkeypatch.setattr(build_crake, "_unsupported", lambda: None)
+    monkeypatch.setattr(build_crake, "_version", lambda cargo: build_crake.RUST)
+    monkeypatch.setattr(build_crake.shutil, "which", found.get)
+    monkeypatch.setattr(
+        build_crake.subprocess,
+        "run",
+        lambda command, **_: subprocess.CompletedProcess(command, 101),
+    )
+    if linker:
+        with pytest.raises(subprocess.CalledProcessError):
+            build_crake.build_library()
+    else:
+        assert not build_crake.build_library()
+        assert "there is no cc" in capsys.readouterr().err
 
 
 def test_a_linux_wheel_names_the_glibc_it_needs(build_crake, monkeypatch):

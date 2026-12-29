@@ -1,9 +1,9 @@
 """Crake's build backend: uv_build, and the compiled loops of `native/` beside it.
 
 uv_build packs only Python, so this puts the library in the package before it runs, and
-names the platform in the wheel after. Without Rust, or on a platform that the loops don't
-support, the package is the same without them. `python native/build_crake.py` builds the
-library alone.
+names the platform in the wheel after. Without Rust or a C linker, or on a platform that
+the loops don't support, the package is the same without them.
+`python native/build_crake.py` builds the library alone.
 """
 
 import base64
@@ -32,7 +32,7 @@ RUST = (1, 89)
 
 
 def build_library() -> bool:
-    """Whether there is one now. Fails if Rust is there but the build fails."""
+    """Whether there is one now. Fails if the build does, unless a linker is missing."""
     LIBRARY.unlink(missing_ok=True)
     cargo = shutil.which("cargo")
     if reason := _unsupported():
@@ -43,19 +43,24 @@ def build_library() -> bool:
         reason = f"they need Rust {RUST[0]}.{RUST[1]}"
     else:
         target = NATIVE / "target"
-        subprocess.run(
+        build = subprocess.run(
             [cargo, "build", "--release", "--locked", "--target-dir", str(target)],
             cwd=NATIVE,
             env=os.environ | {"MACOSX_DEPLOYMENT_TARGET": f"{MACOS}.0"},
-            check=True,
+            check=False,
             # A build backend's standard output is not for messages.
             stdout=sys.stderr,
         )
-        # Replaced and not rewritten, which would crash processes that have it loaded.
-        new = LIBRARY.with_suffix(".new")
-        shutil.copyfile(target / "release" / LIBRARY.name, new)
-        new.replace(LIBRARY)
-        return True
+        if build.returncode == 0:
+            # Replaced and not rewritten, which would crash processes that have it loaded.
+            new = LIBRARY.with_suffix(".new")
+            shutil.copyfile(target / "release" / LIBRARY.name, new)
+            new.replace(LIBRARY)
+            return True
+        # Not checked before, since Cargo's settings can name another linker.
+        if shutil.which("cc"):
+            build.check_returncode()
+        reason = "Rust needs a C linker, and there is no cc; install gcc or clang"
     print(f"crake without its compiled loops: {reason}", file=sys.stderr)
     return False
 
