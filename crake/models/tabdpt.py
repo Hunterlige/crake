@@ -103,7 +103,8 @@ class ClassLabels:
 @dataclass(frozen=True, eq=False)
 class ValueLabels:
     borders: Tensor
-    """The edges of the network's bins, in the target's unit."""
+    """The edges of the network's bins, in the target's unit and in float64, since float32
+    has steps of 128 near a Unix time."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -230,8 +231,8 @@ class TabDPTBackend:
                 quantiles, means = (torch.cat(p) for p in zip(*parts, strict=True))
                 return RegressionResult(
                     levels=QUANTILE_LEVELS,
-                    values=quantiles.double().numpy(),
-                    means=means.double().numpy(),
+                    values=quantiles.numpy(),
+                    means=means.numpy(),
                 )
 
     def _digits(self, classes: int) -> int:
@@ -264,19 +265,17 @@ class TabDPTBackend:
         self, spec: ContextSpec, estimators: int
     ) -> tuple[ValueLabels, list[Tensor]]:
         # Arrow's memory is read-only, which torch warns about unless it copies.
-        y = torch.tensor(floats(spec.target, spec.rows.column(spec.target))).float()
+        y = torch.tensor(floats(spec.target, spec.rows.column(spec.target)))
         if len(y) < 2:
             raise InvalidRequestError("regression needs at least two context rows")
         if not y.isfinite().all():
             raise InvalidRequestError("the target holds values that are not finite")
         y, mean, std = _normalize(y)
-        bins = torch.linspace(*self._model.bin_range, self._model.bins + 1)
+        bins = torch.linspace(*self._model.bin_range, self._model.bins + 1).double()
         borders = bins * std + mean
         if not borders.isfinite().all():
-            raise InvalidRequestError(
-                "the target's values are too far apart for float32"
-            )
-        return ValueLabels(borders=borders), [y[None]] * estimators
+            raise InvalidRequestError("the target's values are too far apart")
+        return ValueLabels(borders=borders), [y[None].float()] * estimators
 
     def _embed(self, inputs: Tensor) -> Tensor:
         # Upstream pads narrow tables with zeros, which add nothing to this product.
@@ -360,7 +359,9 @@ class TabDPTBackend:
     ) -> tuple[Tensor, Tensor]:
         by_estimator = self._head(hidden, slice(self._model.classes, None))
         centers = (labels.borders[:-1] + labels.borders[1:]) / 2
-        mean = (by_estimator.softmax(-1) * centers).sum(-1).mean(0)
+        # Float32 probabilities can sum to 1.0000001, which shifts a mean far from 0.
+        shares = by_estimator.softmax(-1, dtype=torch.float64)
+        mean = (shares * centers).sum(-1).mean(0)
         # Upstream averages the estimators' means, but its quantiles are of their averaged
         # logits.
         logits = by_estimator.mean(0)

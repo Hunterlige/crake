@@ -149,6 +149,20 @@ def test_regression_equals_upstream(backend, upstream_regressor, estimators, wid
     np.testing.assert_allclose(result.mean(), mean, rtol=0, atol=1e-4 * unit)
 
 
+def test_a_target_far_from_zero_keeps_its_precision(backend):
+    # Like Unix times. A float32 has steps of 128 there.
+    x = features(120)
+    y = score(x)
+
+    def answer(y):
+        spec = make_spec(x[:100], y[:100], Task.REGRESSION, estimators=2)
+        result = backend.predict(backend.fit(spec, no_checkpoint), table(x[100:]))
+        assert isinstance(result, RegressionResult)
+        return np.column_stack([result.mean(), result.quantiles([0.1, 0.5, 0.9])])
+
+    np.testing.assert_allclose(answer(y + 1.7e9) - 1.7e9, answer(y), rtol=0, atol=1e-3)
+
+
 def test_fewer_rows_than_components_equals_upstream(backend, upstream_classifier):
     # The last principal component then has no variance, only rounding.
     x = features(90, 140)
@@ -371,7 +385,7 @@ def test_refused_requests(backend):
     for spec, message in [
         (make_spec(infinite, y, regression), "infinite"),
         (make_spec(x, np.where(y > 0, np.inf, y), regression), "not finite"),
-        (make_spec(x, y * 1e20, regression), "too far apart"),
+        (make_spec(x, y * 1e200, regression), "too far apart"),
         (make_spec(huge, y, regression), "too large to standardize"),
         (make_spec(x[:1], y[:1], regression), "two context rows"),
         (make_spec(x, np.zeros(40), classification), "two classes"),
