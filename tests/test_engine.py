@@ -628,9 +628,51 @@ def test_a_predict_gets_threads_by_its_rows_and_estimators(
     run(test())
 
 
-def test_a_fit_and_the_predicts_beside_it_share_the_threads(ten_threads, clock):
+class SharingModel(FakeModel):
+    def few_rows_threads(self):
+        return 8
+
+
+@pytest.mark.parametrize(("rows", "threads"), [(1, 8), (8, 8), (9, 10)])
+def test_few_rows_get_the_threads_that_help_the_model(ten_threads, rows, threads):
     async def test():
-        model = FakeModel()
+        model = SharingModel()
+        engine = LocalEngine([model])
+        context = await engine.fit(spec(num_estimators=1))
+        seen = []
+        model.before_predict = lambda: seen.append(torch.get_num_threads())
+        await context.predict(query(*[1.0] * rows))
+        assert seen == [threads]
+        await engine.close()
+
+    run(test())
+
+
+def test_the_engine_has_the_last_word_on_threads():
+    async def test():
+        before = torch.get_num_threads()
+        torch.set_num_threads(3)
+        try:
+            model = SharingModel()
+            engine = LocalEngine([model])
+            context = await engine.fit(spec(num_estimators=1))
+            seen = []
+            model.before_predict = lambda: seen.append(torch.get_num_threads())
+            await context.predict(query(1.0))
+            assert seen == [3]
+            await engine.close()
+        finally:
+            torch.set_num_threads(before)
+
+    run(test())
+
+
+@pytest.mark.parametrize(("model_class", "beside"), [(FakeModel, 1), (SharingModel, 2)])
+def test_a_fit_and_the_predicts_beside_it_share_the_threads(
+    ten_threads, clock, model_class, beside
+):
+    async def test():
+        model = model_class()
         engine = LocalEngine([model])
         small = await engine.fit(spec(num_estimators=1))
         large = await engine.fit(spec(num_estimators=64))
@@ -657,8 +699,24 @@ def test_a_fit_and_the_predicts_beside_it_share_the_threads(ten_threads, clock):
                 clock.now += 1
             step.open()
         await fit
-        assert predicting == [1, 5]
-        assert fitting == [10, 9, 5, 10]
+        assert predicting == [beside, 5]
+        assert fitting == [10, 10 - beside, 5, 10]
+        await engine.close()
+
+    run(test())
+
+
+def test_a_fit_after_a_predict_leaves_threads_for_one_beside_it(ten_threads, clock):
+    async def test():
+        model = SharingModel()
+        engine = LocalEngine([model])
+        context = await engine.fit(spec(num_estimators=1))
+        await context.predict(query(1.0))
+        fitting = []
+        model.during_fit = lambda *_: fitting.append(torch.get_num_threads())
+        await engine.fit(spec((5.0,)))
+        # And not the 8 that the predict had.
+        assert fitting == [8]
         await engine.close()
 
     run(test())

@@ -90,6 +90,15 @@ def by_input(weight: Tensor) -> Tensor:
     return weight.detach().mT.contiguous()
 
 
+def few_rows_threads() -> int:
+    """Threads that a predict of few rows can use on this CPU: more would not help it."""
+    loops = library()
+    if loops is None:
+        return 2
+    loops.crake_few_rows_threads.restype = ctypes.c_size_t
+    return int(loops.crake_few_rows_threads())
+
+
 def packs_weights() -> bool:
     """Whether `packed` weights are faster here. The answer stays the same."""
     loops = library()

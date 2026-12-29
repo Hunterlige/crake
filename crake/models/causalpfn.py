@@ -40,6 +40,7 @@ from crake.api import (
 from crake.backend import Checkpoint
 from crake.models import survivalpfn_network
 from crake.models.survivalpfn_network import Network, masked_mean, masked_std
+from crake.native import few_rows_threads
 from crake.native import survivalpfn as native
 from crake.tables import FeatureEncoder, floats
 from crake.weights import store_by_column
@@ -125,6 +126,9 @@ class CausalPFNBackend:
     @property
     def info(self) -> ModelInfo:
         return self._info
+
+    def few_rows_threads(self) -> int:
+        return few_rows_threads() if self._loops else 2
 
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> FittedCausalPFN:

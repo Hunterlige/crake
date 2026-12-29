@@ -55,6 +55,18 @@ class Backend[F: Fitted](Protocol):
 
 
 @runtime_checkable
+class SharesFewRows(Protocol):
+    """A backend that knows how many threads help it with few rows on this CPU. Others may leave
+    this out, and a single row then gets 2."""
+
+    def few_rows_threads(self) -> int:
+        """The engine gives a predict at least so many, if it has them, and a quarter of
+        them beside a fit. The model may use fewer, where a small context does not keep them
+        busy."""
+        ...
+
+
+@runtime_checkable
 class Foresees(Protocol):
     """A backend that knows something of a context's size before it fits it. Others may leave
     this out, and then the engine can refuse a context that is too large only after its fit.

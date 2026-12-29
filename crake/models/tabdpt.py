@@ -41,7 +41,7 @@ from crake.api import (
 from crake.backend import Checkpoint
 from crake.models import tabdpt_network
 from crake.models.tabdpt_network import Layer, TabDPTNetwork
-from crake.native import fit_units
+from crake.native import few_rows_threads, fit_units
 from crake.native import tabdpt as native
 from crake.tables import FeatureEncoder, classes_and_codes, count_classes, floats
 from crake.weights import store_by_column
@@ -156,6 +156,9 @@ class TabDPTBackend:
         numbers = 2 * sum(layer.heads * layer.channels for layer in self._layers)
         rows = len(self._model.thinking_embed) + spec.rows.num_rows
         return passes * rows * numbers * 4
+
+    def few_rows_threads(self) -> int:
+        return few_rows_threads() if self._loops else 2
 
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> TabDPTFitted:

@@ -46,7 +46,7 @@ When sessions fill the first budget, or requests the second, the server answers 
 
 ## Threads
 
-The engine runs one model call at a time, and `--threads` sets how many cores that call uses. More threads help fits, large predicts and many estimators. For single rows on a small model, 1 or 2 can be faster. Measure with your own tables; `metadata.timing_seconds` in each answer splits the time into `queued`, `fit` and `predict`.
+The engine runs one model call at a time, and `--threads` sets how many cores that call uses. More threads help fits, large predicts and many estimators. A single row uses only as many as help it: at most 2 on Apple silicon, whose cores share their matrix units, and at most 8 on x86. Measure with your own tables; `metadata.timing_seconds` in each answer splits the time into `queued`, `fit` and `predict`.
 
 - If `predict` is the larger part, try another thread count or a smaller model.
 - If `queued` is, the process is busy: add replicas.

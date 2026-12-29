@@ -31,7 +31,7 @@ from crake.models import recipe, tabicl_network
 from crake.models.blocks import Stored, in_passes, nbytes, stack
 from crake.models.recipe import Classes, Columns, Numbers, Power, Recipe, Steps
 from crake.models.tabicl_network import CLASSES, TEMPERATURE, Cache, Node, TabICLNetwork
-from crake.native import tabicl
+from crake.native import few_rows_threads, tabicl
 from crake.native.tabicl import TabICLLoops
 from crake.tables import FeatureEncoder
 
@@ -76,6 +76,9 @@ class TabICLBackend:
         than outputs without what the tree holds below its root."""
         estimators = spec.num_estimators or _INFO.default_num_estimators
         return estimators * spec.rows.num_rows * tabicl_network.ROW_NBYTES
+
+    def few_rows_threads(self) -> int:
+        return few_rows_threads() if any(self._loops.values()) else 2
 
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> TabICLContext:

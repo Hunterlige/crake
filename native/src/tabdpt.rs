@@ -4,6 +4,7 @@
 //! Adapted from TabDPT (Apache-2.0) and rewritten in Rust; see THIRD_PARTY_NOTICES.md.
 
 use crate::blas::{Matrix, multiply};
+use crate::cpu::FEW_ROWS_THREADS;
 use crate::ops::*;
 use crate::team::{Crew, Queries, Scratch, Shared, share, share_queries, with_crew};
 
@@ -55,10 +56,12 @@ pub struct Cache {
 }
 
 /// Threads of the crew for a few query rows, which share every step on x86: a step's weights
-/// are megabytes that one thread waits for. Elsewhere only `attend` shares them.
-pub fn crew_size(threads: usize) -> usize {
+/// are megabytes that one thread waits for. Elsewhere only `attend` shares them. Threads beyond
+/// the heads find nothing to do in `attend_shared`, and with 8 for the 6 heads of SurvivalPFN
+/// and CausalPFN a row took up to a half longer than with 6.
+pub fn crew_size(threads: usize, heads: usize) -> usize {
     if cfg!(target_arch = "x86_64") {
-        threads
+        threads.min(FEW_ROWS_THREADS).min(heads)
     } else {
         1
     }
@@ -73,7 +76,7 @@ pub fn share_rows(
     scratch: impl Fn(usize) -> usize,
     job: impl Fn(Queries, Scratch) + Sync,
 ) {
-    if crew_size(threads) == 1 || passes > 1 || rows == 0 || rows > FEW {
+    if cfg!(not(target_arch = "x86_64")) || threads == 1 || passes > 1 || rows == 0 || rows > FEW {
         return share_queries(threads, passes, rows, scratch, job);
     }
     let all = Queries {
@@ -246,12 +249,23 @@ pub unsafe extern "C" fn tabdpt_predict_rows(
         let (net, cache, x) = shared.get();
         let x = x.add((some.pass * rows + some.first) * net.width);
         let (n, threads) = (some.rows, some.threads);
-        with_crew(crew_size(threads), net.scratch(n, cache), |crew| {
-            for i in 0..net.depth {
-                let (w, context) = (net.layer(i), net.context(cache, i, some.pass));
-                net.run_layer(w, context, cache.scale, x, n, threads, crew, scratch);
-            }
-        });
+        // One row that reads few others: on a Xeon 6438M, 8 threads took a third longer than 4
+        // with 1,000 rows in the context, and less time from 2,500 on.
+        let most = if n == 1 && cache.rows < 2048 {
+            4
+        } else {
+            threads
+        };
+        with_crew(
+            crew_size(threads.min(most), net.heads),
+            net.scratch(n, cache),
+            |crew| {
+                for i in 0..net.depth {
+                    let (w, context) = (net.layer(i), net.context(cache, i, some.pass));
+                    net.run_layer(w, context, cache.scale, x, n, threads, crew, scratch);
+                }
+            },
+        );
     });
 }
 

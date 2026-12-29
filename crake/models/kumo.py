@@ -43,7 +43,7 @@ from crake.models.recipe import (
     Robust,
     Steps,
 )
-from crake.native import kumo
+from crake.native import few_rows_threads, kumo
 from crake.tables import FeatureEncoder, count_classes
 
 # Rows: the pretraining scope in sdm's `KumoTabular.metadata`. Features: what one
@@ -137,6 +137,10 @@ class KumoBackend:
             passes *= _code_count(classes) if classes > CLASSES else 1
         size = kumo_network.SIZES[self._info.id.removeprefix(_PREFIX)]
         return passes * spec.rows.num_rows * size.row_nbytes
+
+    def few_rows_threads(self) -> int:
+        compiled = not any(isinstance(n, PyTorch) for n in self._networks.values())
+        return few_rows_threads() if compiled else 2
 
     @torch.inference_mode()
     def fit(self, spec: ContextSpec, checkpoint: Checkpoint) -> KumoContext:

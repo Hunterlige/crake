@@ -164,12 +164,16 @@ pub unsafe extern "C" fn survivalpfn_predict_rows(
         let (net, cache, x) = shared.get();
         let x = x.add(some.first * net.width);
         let (n, threads) = (some.rows, some.threads);
-        with_crew(crew_size(threads), net.scratch(n, cache), |crew| {
-            for i in 0..net.depth {
-                let context = net.context(cache, i);
-                net.run_layer(net.layer(i), context, x, n, threads, crew, scratch);
-            }
-        });
+        with_crew(
+            crew_size(threads, net.heads),
+            net.scratch(n, cache),
+            |crew| {
+                for i in 0..net.depth {
+                    let context = net.context(cache, i);
+                    net.run_layer(net.layer(i), context, x, n, threads, crew, scratch);
+                }
+            },
+        );
     });
 }
 

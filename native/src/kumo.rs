@@ -15,6 +15,7 @@
 //! THIRD_PARTY_NOTICES.md.
 
 use crate::blas::{Matrix, multiply, sincos};
+use crate::cpu::FEW_ROWS_THREADS;
 use crate::kernels::softmax_row;
 use crate::kumo_recipe::Column;
 use crate::ops::*;
@@ -569,17 +570,16 @@ unsafe fn read_own_row(
 /// cores of an M4 Max share two: a third thread then cost more than it saved. It takes several
 /// rows that read many others to keep 6 busy, and more were slower again.
 ///
-/// Every core of an x86 CPU has its own vector units: on a Xeon 6438M, 8 threads answered one
-/// row in less than half the time of 2, and 16 rows in half. More were not measured.
+/// On a Xeon 6438M, 8 threads were best for 1 to 16 rows and any context from 100 rows on.
 fn crew_size(threads: usize, n: usize, context: usize) -> usize {
     if cfg!(target_arch = "x86_64") {
-        return threads.min(8);
+        return threads.min(FEW_ROWS_THREADS);
     }
     const PAIRS: usize = 1 << 14;
     let most = if threads >= 5 && n > 1 && n * context >= PAIRS {
         6
     } else {
-        2
+        FEW_ROWS_THREADS
     };
     threads.min(most)
 }

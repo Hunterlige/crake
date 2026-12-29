@@ -43,7 +43,7 @@ from crake.api import (
     TooLargeError,
     TreatmentEffectResult,
 )
-from crake.backend import Backend, Foresees
+from crake.backend import Backend, Foresees, SharesFewRows
 
 DEFAULT_MAX_BYTES = 4 << 30
 
@@ -308,6 +308,8 @@ class LocalEngine:
         self._predicts_until = -inf
         """When the fit may use those threads again."""
         # Used by the worker only:
+        self._threads_beside_fit = 0
+        """What the last predict would have had beside a fit."""
         self._stored: OrderedDict[_Entry, None] = OrderedDict()
         """Every fitted entry, least recently used first."""
         self._bytes = 0
@@ -617,6 +619,8 @@ class LocalEngine:
         started = monotonic()
         unanswered = self._answer(entry, entry.serving)
         stopped = monotonic()
+        # The next predict may run beside a fit, and the fit leaves it so many.
+        self._predict_threads = self._threads_beside_fit
         self._predicts_until = stopped + _PREDICTS_LINGER
         with self._wake:
             left = set(unanswered)
@@ -653,7 +657,9 @@ class LocalEngine:
             rows = group[0].rows.slice(0, self._max_batch_rows)
             if len(group) > 1:
                 rows = pa.concat_tables([r.rows for r in group]).combine_chunks()
-            self._share_threads(rows.num_rows, entry.summary.num_estimators)
+            self._share_threads(
+                entry.backend, rows.num_rows, entry.summary.num_estimators
+            )
             result = entry.backend.predict(entry.fitted, rows)
             stopped = monotonic()
             answers: list[Result] = []
@@ -687,19 +693,26 @@ class LocalEngine:
         _set_apart(group[half:])
         return [*group, *rest]
 
-    def _share_threads(self, rows: int, estimators: int) -> None:
+    def _share_threads(self, backend: Backend[Any], rows: int, estimators: int) -> None:
         # On an M4 Max, the compiled loops then took at most a fifth longer than with their
         # best number, for 1 to 256 rows, and used fewer cores for few rows. Over HTTP,
         # where the size of a batch keeps changing, both TabDPT and Kumo answered more
         # requests with powers of two than with a thread for every row.
         #
-        # A single row gets a second thread, but not beside a fit: there Kumo, TabDPT and
-        # TabICL answered it sooner on average with one, most of all when requests came with
-        # pauses, though the slowest 1% sometimes took 1 to 2 ms longer.
-        fitting = self._fitting is not None
-        threads = max(1 if fitting else 2, 1 << (rows * estimators - 1).bit_length())
-        most = self._threads // 2 if fitting else self._threads
-        self._predict_threads = max(1, min(threads, most))
+        # A few rows get as many as help the model on this CPU: 2 on an M4 Max, whose cores
+        # share their matrix units, and 8 on a Xeon, where each has its own.
+        #
+        # Beside a fit, they get a quarter of that. On the M4 Max, Kumo, TabDPT and TabICL
+        # then answered a single row sooner on average with one thread, most of all when
+        # requests came with pauses, though the slowest 1% sometimes took 1 to 2 ms longer.
+        # On the Xeon with 10 threads, Kumo and TabDPT took little more than half the time
+        # with 2, and the fit 6 to 7% longer. With 4 it took over 40% longer.
+        few = backend.few_rows_threads() if isinstance(backend, SharesFewRows) else 2
+        by_size = 1 << (rows * estimators - 1).bit_length()
+        beside = max(1, min(max(few // 4, by_size), self._threads // 2))
+        alone = min(max(few, by_size), self._threads)
+        self._predict_threads = alone if self._fitting is None else beside
+        self._threads_beside_fit = beside
         self._predicts_until = inf
         self._use_threads(self._predict_threads)
 

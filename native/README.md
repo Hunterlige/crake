@@ -53,7 +53,7 @@ These choices were measured on one CPU, a Xeon Gold 6438M with AVX-512 and 2 MiB
 | | 1 row | 15.6 | 5.5 |
 | | 256 rows | 175 | 135 |
 
-These are calls of the model itself. The engine gives a single row at most 2 threads.
+These are calls of the model itself. `FEW_ROWS_THREADS` in `cpu.rs` tells the engine how many threads help with few rows on this CPU.
 
 ## Source
 
@@ -64,7 +64,7 @@ These are calls of the model itself. The engine gives a single row at most 2 thr
 | `blas.rs`, `kernels.rs`, `sme.rs` | Accelerate's products, NEON loops, SME2 kernels. Only these, `ops.rs`, `tabicl.rs` and `x86/` know the CPU. |
 | `x86/blas.rs`, `x86/kernels.rs` | Take the place of the files of the same name on x86, and of the NEON loops in `ops.rs`. |
 | `x86/vector.rs` | AVX2 and AVX-512 behind one trait. Each x86 loop is written once, and `dispatch!` compiles it for both. |
-| `cpu.rs` | Which instructions the loops use, for Python. |
+| `cpu.rs` | Which instructions the loops use, and how many threads help with few rows, for Python. |
 | `sdm.rs` | The transformer block that Kumo-Tabular and TabICL share. |
 | `kumo.rs`, `kumo_recipe.rs` | Kumo-Tabular, and how it prepares query rows. |
 | `tabdpt.rs` | A whole network: start here. |
