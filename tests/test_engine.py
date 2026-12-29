@@ -870,6 +870,34 @@ def test_a_lone_caller_is_never_made_to_wait(clock, patience):
     run(test())
 
 
+def test_a_caller_that_asks_again_at_once_is_counted_once(monkeypatch):
+    async def test():
+        engine = LocalEngine([FakeModel()])
+        context = await engine.fit(spec())
+        entry = context._entry
+        send = engine_module._send
+        last = threading.Event()
+
+        def send_and_let_it_ask(replies):
+            send(replies)
+            deadline = time.monotonic() + PATIENCE
+            while not entry.waiting and not last.is_set():
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+
+        monkeypatch.setattr(engine_module, "_send", send_and_let_it_ask)
+        counts = []
+        for _ in range(3):
+            await context.predict(query(1.0))
+            counts.append(entry.callers)
+        last.set()
+        await engine.close()
+        assert counts == [1, 1, 1]
+        assert entry.callers == 1
+
+    run(test())
+
+
 @pytest.mark.parametrize("other", ["fit", "context", "full", "close"])
 def test_a_batch_stops_waiting_when_there_is_other_work(clock, patience, other):
     async def test():

@@ -629,7 +629,7 @@ class LocalEngine:
                 self._ready.pop(entry, None)
                 return  # All cancelled, and the entry may be released by now.
         started = monotonic()
-        unanswered = self._answer(entry, entry.serving)
+        answers, unanswered = self._answer(entry, entry.serving)
         stopped = monotonic()
         # The next predict may run beside a fit, and the fit leaves it so many.
         self._predict_threads = self._threads_beside_fit
@@ -657,11 +657,17 @@ class LocalEngine:
                 self._ready[entry] = None
             else:
                 self._ready.pop(entry, None)
+        # Only now, or a caller that asks again at once would be counted twice above, and
+        # the next batch would wait for it.
+        _send(answers)
+        del answers  # An error's traceback leads here, and would never be freed.
         self._stored.move_to_end(entry)
         self._release_if_done(entry)
 
-    def _answer(self, entry: _Entry, batch: list[_Request]) -> list[_Request]:
-        """Answer what one call can, and return what is left, in pieces that can merge."""
+    def _answer(
+        self, entry: _Entry, batch: list[_Request]
+    ) -> tuple[list[tuple[_Reply[Any], object]], list[_Request]]:
+        """The answers one call can give, and what is left, in pieces that can merge."""
         group, rest = batch, []
         started = monotonic()
         try:
@@ -686,7 +692,7 @@ class LocalEngine:
                 request.predicting += stopped - started
                 request.rows = request.rows.slice(rows.num_rows)
                 request.piece = None
-                return [request, *rest]
+                return [], [request, *rest]
             for i, request in enumerate(group):
                 request.predicting += stopped - started
                 timing = entry.timing(request, stopped)
@@ -694,16 +700,14 @@ class LocalEngine:
                 answers[i] = replace(answer, timing=timing)
         except BaseException as e:  # noqa: BLE001 (it goes to the caller)
             if len(group) == 1:
-                group[0].reply.send(e)
-                return rest
+                return [(group[0].reply, e)], rest
         else:
-            _send(zip((r.reply for r in group), answers, strict=True))
-            return rest
+            return [*zip((r.reply for r in group), answers, strict=True)], rest
         # Halving finds the one at fault in few calls, and the others stay merged.
         half = len(group) // 2
         _set_apart(group[:half])
         _set_apart(group[half:])
-        return [*group, *rest]
+        return [], [*group, *rest]
 
     def _share_threads(self, backend: Backend[Any], rows: int, estimators: int) -> None:
         # On an M4 Max, the compiled loops then took at most a fifth longer than with their
