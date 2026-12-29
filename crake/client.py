@@ -74,8 +74,20 @@ class CrakeClient:
         )
         self.timeout_seconds = timeout_seconds
         self._api_key = api_key
-        self._http = self._connect()
-        weakref.finalize(self, self._http.close)
+        self._open()
+
+    def _open(self) -> None:
+        self._connections = self._connect()
+        self._disconnect = weakref.finalize(self, self._connections.close)
+        self._pid = os.getpid()
+
+    @property
+    def _http(self) -> httpx.Client:
+        if self._pid != os.getpid():
+            # In a fork, which would read its parent's answers from the same connections.
+            self._disconnect.detach()
+            self._open()
+        return self._connections
 
     def _connect(self) -> httpx.Client:
         key = self._api_key or os.environ.get(API_KEY_ENV) or ""
@@ -236,7 +248,7 @@ class Session:
     def __init__(self, client: CrakeClient, session_id: str) -> None:
         self.id = session_id
         self._client = client
-        self.close = weakref.finalize(self, client._release, session_id)
+        self.close = weakref.finalize(self, _release, client, session_id, os.getpid())
 
     def predict(
         self,
@@ -258,6 +270,12 @@ class Session:
         if [item["row_index"] for item in items] != [*range(table.num_rows)]:
             raise _malformed("it does not answer each row once")
         return items
+
+
+def _release(client: CrakeClient, session_id: str, pid: int) -> None:
+    # A fork only has a copy: its parent still uses the session.
+    if pid == os.getpid():
+        client._release(session_id)
 
 
 def _sendable(rows: ArrowTable) -> pa.Table:

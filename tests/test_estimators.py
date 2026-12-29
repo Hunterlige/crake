@@ -279,6 +279,22 @@ def test_releasing_a_session_does_not_wait_for_a_server_that_hangs(monkeypatch):
         assert time.perf_counter() - before < 2.5
 
 
+def test_forks_share_neither_connections_nor_the_release(forest, monkeypatch):
+    x, y = mixed_table()
+    classifier = CrakeClassifier(client=CrakeClient()).fit(x, y)
+    client: Any = classifier.client
+    http, fits = client._http, len(forest.specs)
+    assert client._http is http
+    with monkeypatch.context() as patch:
+        patch.setattr("crake.client.os.getpid", lambda: -1)
+        assert client._http is not http
+        assert not http.is_closed  # Its parent may be using it.
+        expected = classifier.predict_proba(x)
+        classifier._session.close()
+    np.testing.assert_array_equal(classifier.predict_proba(x), expected)
+    assert len(forest.specs) == fits
+
+
 def test_copies_outlive_the_original(forest):
     x, y = mixed_table()
     classifier = CrakeClassifier().fit(x, y)
