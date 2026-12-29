@@ -144,9 +144,7 @@ class _CrakeEstimator(BaseEstimator):
         if not _is_pandas(x):
             return [*zip(table.column_names, table.columns, strict=True)]
         # By column, as pandas' own Arrow export doesn't say which one it can't convert.
-        return [
-            (name, _to_arrow(name, x.iloc[:, i])) for i, name in enumerate(x.columns)
-        ]
+        return [(name, _to_arrow(name, column)) for name, column in x.items()]
 
 
 class CrakeClassifier(ClassifierMixin, _CrakeEstimator):
