@@ -449,7 +449,7 @@ def test_corrupt_arrow_is_refused():
     )
     payload = changed(CLASSIFICATION)
     corrupt = ipc(pa.table({"customer": [1], "age": [1], "plan": bad}))
-    for data in (corrupt, ipc(ARROW_QUERY)[:-100], b"junk", b""):
+    for data in (corrupt, ipc(ARROW_QUERY)[:-100], b"junk", b"ARROW1", b""):
         payload["predict"]["instance_table"] = {
             "format": "arrow_ipc",
             "transport": "base64",

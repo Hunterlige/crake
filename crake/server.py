@@ -718,7 +718,7 @@ def _arrow_bytes(
 def _read_arrow(data: bytes, where: str, take: Callable[[int], None]) -> pa.Table:
     """The table as sent, which nothing has checked yet beyond its framing."""
     # An Arrow file is a stream between a magic number and an index.
-    source = pa.py_buffer(data).slice(8 if data.startswith(b"ARROW1") else 0)
+    source = pa.py_buffer(data).slice(8 if data.startswith(b"ARROW1\0\0") else 0)
     try:
         for metadata in _message_metadata(data, len(data) - source.size):
             _refuse_expansion(metadata, where)
