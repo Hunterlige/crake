@@ -1757,7 +1757,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         torch.set_num_threads(args.threads)
     try:
         _check_port(args.host, args.port)
-        asyncio.run(_serve(args), loop_factory=_new_event_loop)
+        # Not in the event loop, which would hold back Ctrl-C until all are loaded.
+        backends = [_load(name, args.task) for name in dict.fromkeys(args.model)]
+        asyncio.run(_serve(args, backends), loop_factory=_new_event_loop)
     except CrakeError as e:
         parser.exit(1, f"{parser.prog}: error: {e}\n")
     except KeyboardInterrupt:
@@ -1805,12 +1807,9 @@ def _load(name: str, task: Task | None) -> Backend[Any]:
         ) from None
 
 
-async def _serve(args: argparse.Namespace) -> None:
+async def _serve(args: argparse.Namespace, backends: Sequence[Backend[Any]]) -> None:
     # Listening starts after the models are loaded, so answering at all means ready.
-    engine = LocalEngine(
-        [_load(name, args.task) for name in dict.fromkeys(args.model)],
-        max_bytes=args.max_context_bytes,
-    )
+    engine = LocalEngine(backends, max_bytes=args.max_context_bytes)
     try:
         app = create_app(
             engine,

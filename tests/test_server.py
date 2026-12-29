@@ -3,6 +3,7 @@ import base64
 import copy
 import io
 import json
+import signal
 import socket
 import struct
 import sys
@@ -1904,6 +1905,20 @@ def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
     loading, error = capsys.readouterr().err.splitlines()
     assert "tabicl-v2" in loading
     assert error.endswith("error: accept the terms first")
+
+
+def test_ctrl_c_stops_the_loading_of_models(monkeypatch):
+    def load(*_: object) -> None:
+        signal.raise_signal(signal.SIGINT)
+        pytest.fail("loaded on")
+
+    monkeypatch.setattr(server.models, "load", load)
+    # A shell may have its background jobs ignore the signal, and so this test.
+    before = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        server.main(["tabicl-v2", "--port", "0"])
+    finally:
+        signal.signal(signal.SIGINT, before)
 
 
 def test_the_task_to_load_is_passed_on(monkeypatch):
