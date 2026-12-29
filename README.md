@@ -1,5 +1,5 @@
 [![PyPI](https://img.shields.io/pypi/v/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
-[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](https://github.com/Hunterlige/crake/blob/main/LICENSE)
 [![Python versions](https://img.shields.io/pypi/pyversions/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
 [![CI](https://github.com/Hunterlige/crake/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Hunterlige/crake/actions/workflows/ci.yml)
 
@@ -9,11 +9,11 @@
 A fast inference engine for tabular foundation models, which predict from a table of labeled rows without training on it.
 
 <p align="center">
-  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 4.8 to 6.2 times faster than sdm, fits 3.1 to 4.0 times faster, and serves 8 callers 14 to 15 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
+  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 4.8 to 6.1 times faster than sdm, fits 3.1 to 3.9 times faster, and serves 8 callers 13 to 16 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
 </p>
 
 <p align="center">
-  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="#benchmarks">Details</a>.</i>
+  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="https://github.com/Hunterlige/crake#benchmarks">Details</a>.</i>
 </p>
 
 - ⚡️ About 5x faster predictions than `sdm`
@@ -56,7 +56,7 @@ print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 
 `X` and `y` can be polars, pandas, DuckDB or pyarrow tables too.
 
-The server has no authentication, and listens on localhost only. Before others may use it, put a [gateway](docs/deployment.md#gateway) in front.
+The server has no authentication, and listens on localhost only. Before others may use it, put a [gateway](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md#gateway) in front.
 
 ## Models
 
@@ -75,53 +75,53 @@ The server enforces these limits on labeled rows and features, but a table may n
 
 | | |
 | --- | --- |
-| [How the engine works](docs/how-it-works.md) | Fit and predict, merging, fairness, memory |
-| [API](API.md) | The Python engine, the scikit-learn client and the HTTP API, which follows NVIDIA's NIM |
-| [Deployment](docs/deployment.md) | Sessions, memory, threads, gateways, several replicas |
-| [Security](SECURITY.md) | What the server defends against, what it leaves to you, and how to report a problem |
-| [Adding a model](docs/adding-a-model.md) | A tiny model from start to finish |
+| [How the engine works](https://github.com/Hunterlige/crake/blob/main/docs/how-it-works.md) | Fit and predict, merging, fairness, memory |
+| [API](https://github.com/Hunterlige/crake/blob/main/API.md) | The Python engine, the scikit-learn client and the HTTP API, which follows NVIDIA's NIM |
+| [Deployment](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md) | Sessions, memory, threads, gateways, several replicas |
+| [Security](https://github.com/Hunterlige/crake/blob/main/SECURITY.md) | What the server defends against, what it leaves to you, and how to report a problem |
+| [Adding a model](https://github.com/Hunterlige/crake/blob/main/docs/adding-a-model.md) | A tiny model from start to finish |
 
 Examples, all on small tables, to run from a clone of this repository:
 
 | | Shows | Needs |
 | --- | --- | --- |
-| [churn_polars.py](examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
-| [quantiles.py](examples/quantiles.py) | a range for each prediction | the server above |
-| [sessions.sh](examples/sessions.sh) | HTTP with curl | the server above |
-| [survival.py](examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
-| [toy_model.py](examples/toy_model.py) | a model of your own | nothing more |
+| [churn_polars.py](https://github.com/Hunterlige/crake/blob/main/examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
+| [quantiles.py](https://github.com/Hunterlige/crake/blob/main/examples/quantiles.py) | a range for each prediction | the server above |
+| [sessions.sh](https://github.com/Hunterlige/crake/blob/main/examples/sessions.sh) | HTTP with curl | the server above |
+| [survival.py](https://github.com/Hunterlige/crake/blob/main/examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
+| [toy_model.py](https://github.com/Hunterlige/crake/blob/main/examples/toy_model.py) | a model of your own | nothing more |
 
 ## Benchmarks
 
 <!-- benchmarks: every benchmark figure of the project is in this section, or in the chart and list at the top. Replace the table's together, from one run of bench/benchmark.py. -->
 
-The chart at the top is newer than the table here. **The table's figures are from before the compiled loops and the new scheduling, and are due to be measured again.** One run on 2026-12-24: Apple M4 Max, macOS 15.7, torch 2.16, 2 threads, tables of 1,000 rows from `adult`, medians over 3 processes. Times are in milliseconds.
+One run on 2026-12-28: Apple M4 Max, macOS 15.7, torch 2.16, 2 threads, tables of 1,000 rows from `adult`, medians over 3 processes. Times are in milliseconds.
 
 | | First fit | 1 row | 256 rows | 8 callers, requests/s | Slowest 1 row during a fit | That fit | Peak memory, MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Kumo-Tabular small**, 1 estimator | | | | | | | |
-| `sdm` | 275 | 6.3 | 71 | 164 | 263 | 258 | 1,237 |
-| Crake | 267 | 6.5 | 70 | 356 | 30 | 574 | 1,342 |
+| `sdm` | 292 | 6.4 | 74 | 152 | 292 | 286 | 1,263 |
+| Crake | 132 | 1.4 | 22 | 2,173 | 1.8 | 192 | 900 |
 | **TabICL v2**, 8 estimators | | | | | | | |
-| `tabicl` | 2,050 | 18 | 411 | 58 | 2,021 | 2,004 | 3,889 |
-| `sdm` | 1,732 | 23 | 410 | 43 | 1,698 | 1,678 | 4,057 |
-| `tabctx` | 2,037 | 24 | 418 | 205 | 56 | 2,315 | 4,011 |
-| Crake | 1,602 | 25 | 444 | 110 | 45 | 6,789 | 4,057 |
+| `tabicl` | 2,257 | 21 | 452 | 49 | 2,244 | 2,223 | 3,951 |
+| `sdm` | 1,847 | 24 | 455 | 39 | 1,864 | 1,842 | 4,171 |
+| `tabctx` | 2,312 | 27 | 464 | 186 | 60 | 2,481 | 3,839 |
+| Crake | 883 | 4.3 | 168 | 787 | 7.8 | 1,753 | 3,045 |
 | **TabDPT 1.3**, 1 estimator | | | | | | | |
-| `tabdpt` | 1.2 | 273 | 326 | 4 | 279 | 1.2 | 828 |
-| `tabctx` | 1.1 | 282 | 337 | 28 | 285 | 1.2 | 832 |
-| Crake | 287 | 4.9 | 68 | 421 | 7.2 | 884 | 1,684 |
+| `tabdpt` | 1.3 | 305 | 357 | 3.2 | 314 | 1.6 | 867 |
+| `tabctx` | 1.3 | 300 | 356 | 26 | 300 | 1.5 | 864 |
+| Crake | 206 | 3.0 | 32 | 1,110 | 4.3 | 340 | 1,590 |
 
-- **One caller:** no faster than libraries that keep the context (`sdm`, and `tabicl` with its cache on). TabDPT's library keeps nothing: its fit does almost no work, and every prediction runs the whole table again.
-- **Several callers:** the libraries are not servers and run here behind a lock. [tabctx](https://github.com/VectorInstitute/tabctx) is the only other engine compared here, and it serves almost twice as many requests as Crake on TabICL.
-- **During a fit:** Crake kept predictions fast by slowing the fit, up to four times. Fits now have their own thread.
+- **One caller:** faster than the libraries that keep the context (`sdm`, and `tabicl` with its cache on), in fits and in predictions. TabDPT's library keeps nothing: its fit does almost no work, and every prediction runs the whole table again.
+- **Several callers:** the libraries are not servers and run here behind a lock. [tabctx](https://github.com/VectorInstitute/tabctx) is the only other engine compared here. Crake serves about four times its requests on TabICL.
+- **During a fit:** Crake keeps predictions fast by slowing the fit, up to two times.
 
-**Memory of one fitted context**, with 1,000 rows, 10 numerical features and each model's default estimators: 1,064 MiB for TabDPT, which has 8, and 51 to 78 MiB for Kumo-Tabular small and large, TabICL, SurvivalPFN and CausalPFN, which have 1.
+**Memory of one fitted context**, with 1,000 rows, 10 numerical features and each model's default estimators: 1,064 MiB for TabDPT, which has 8, and 51 to 59 MiB for Kumo-Tabular small and large, TabICL, SurvivalPFN and CausalPFN, which have 1.
 
-Three runs do not settle differences of a few percent. Not measured: GPUs, x86 processors, larger tables, HTTP. [bench/](bench/README.md) has the method, its limits, and the command to repeat it.
+Three runs do not settle differences of a few percent. Not measured: GPUs, x86 processors, larger tables, HTTP. [bench/](https://github.com/Hunterlige/crake/blob/main/bench/README.md) has the method, its limits, and the command to repeat it.
 
 ## License
 
-Crake is under the [Apache License 2.0](LICENSE). Some files are adapted from other projects, which [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists with their licenses.
+Crake is under the [Apache License 2.0](https://github.com/Hunterlige/crake/blob/main/LICENSE). Some files are adapted from other projects, which [THIRD_PARTY_NOTICES.md](https://github.com/Hunterlige/crake/blob/main/THIRD_PARTY_NOTICES.md) lists with their licenses.
 
 Crake is an independent project. It is not affiliated with or endorsed by NVIDIA, Prior Labs, vLLM, the PyTorch Foundation or the authors of the models it runs. Their names and trademarks are used only to say what Crake works with.
