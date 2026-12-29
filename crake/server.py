@@ -1695,6 +1695,25 @@ def _port(text: str) -> int:
     return value
 
 
+def _header(text: str) -> str:
+    # No request could carry another, so all tenants would share one namespace.
+    if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", text):
+        raise argparse.ArgumentTypeError(f"{text!r} is not the name of a header")
+    return text
+
+
+def _host_name(text: str) -> str:
+    # No request would match another, such as one with a port or a wildcard.
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        if not re.fullmatch(r"[^\s/:@*\[\]]+", text):
+            raise argparse.ArgumentTypeError(
+                f"{text!r} is not a name or address, without a port"
+            ) from None
+    return text
+
+
 # What argparse calls them when the text is not a number.
 _positive.__name__ = _port.__name__ = "int"
 
@@ -1726,10 +1745,13 @@ def main(argv: Sequence[str] | None = None) -> None:
         "1 can mean two busy cores",
     )
     parser.add_argument(
-        "--namespace-header", help="the header that names the tenant; it is trusted"
+        "--namespace-header",
+        type=_header,
+        help="the header that names the tenant; it is trusted",
     )
     parser.add_argument(
         "--allowed-host",
+        type=_host_name,
         action="append",
         default=[],
         help="another name that requests may call the server by, such as a gateway's; "

@@ -1968,13 +1968,24 @@ def test_a_port_in_use_is_noticed_before_models_load(monkeypatch, capsys):
         ["--max-context-bytes", "-5"],
         ["--max-request-bytes", "0"],
         ["--max-body-bytes", "0"],
+        ["--namespace-header", ""],
+        ["--namespace-header", "X-Org:"],
+        ["--allowed-host", ""],
+        ["--allowed-host", "gateway:8000"],
+        ["--allowed-host", "http://gateway"],
+        ["--allowed-host", "*"],
     ],
 )
-def test_numbers_out_of_range_are_refused(monkeypatch, capsys, options):
+def test_options_that_can_not_work_are_refused(monkeypatch, capsys, options):
     monkeypatch.setattr(server.models, "load", lambda *_: pytest.fail("loaded"))
     with pytest.raises(SystemExit, match="2"):
         server.main(["tabicl-v2", *options])
     assert f"error: argument {options[0]}: " in capsys.readouterr().err
+
+
+def test_hosts_to_allow_are_names_or_addresses():
+    for host in ("gateway.example", "my_host", "10.0.0.1", "::1"):
+        assert server._host_name(host) == host
 
 
 def test_a_host_that_is_not_here_is_noticed_before_models_load(monkeypatch, capsys):
