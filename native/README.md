@@ -61,12 +61,14 @@ These are calls of the model itself. `FEW_ROWS_THREADS` in `cpu.rs` tells the en
 | --- | --- |
 | `team.rs` | Threads: `share` for any jobs, `share_queries` for query rows. Scratch memory. |
 | `ops.rs` | The steps networks are made of: norms, linear layers, activations, rotation, `store_keys` and `store_values`, `attend`. |
-| `blas.rs`, `kernels.rs`, `sme.rs` | Accelerate's products, NEON loops, SME2 kernels. Only these, `ops.rs`, `tabicl.rs` and `x86/` know the CPU. |
+| `blas.rs`, `kernels.rs`, `sme.rs` | Accelerate's products, NEON loops, SME2 kernels. |
 | `x86/blas.rs`, `x86/kernels.rs` | Take the place of the files of the same name on x86, and of the NEON loops in `ops.rs`. |
 | `x86/vector.rs` | AVX2 and AVX-512 behind one trait. Each x86 loop is written once, and `dispatch!` compiles it for both. |
 | `cpu.rs` | Which instructions the loops use, and how many threads help with few rows, for Python. |
 | `sdm.rs` | The transformer block that Kumo-Tabular and TabICL share. |
 | `kumo.rs`, `kumo_recipe.rs` | Kumo-Tabular, and how it prepares query rows. |
+| `tabicl.rs` | TabICL. |
+| `survivalpfn.rs` | SurvivalPFN and CausalPFN. |
 | `tabdpt.rs` | A whole network: start here. |
 
 Each network's file has a binding of the same name in `crake/native/`, which mirrors its structs and checks every shape before Rust gets an address.
