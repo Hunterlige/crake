@@ -22,7 +22,7 @@ from sdm.models.tabiclv2.model import _TabICLv2
 from sdm.processing.execution import RecipeExecution
 
 from crake.api import ColumnType, ContextSpec, Task
-from crake.models import kumo, tabicl
+from crake.models import kumo, recipe, tabicl
 from crake.models.blocks import rename
 from crake.models.kumo_network import KumoNetwork, Size
 from crake.models.tabicl_network import TabICLNetwork
@@ -269,3 +269,20 @@ def test_tabicls_network_equals_sdms(classes):
         cache = network.fit(x, y, count, nothing)
         options = {"num_classes": max(count, 10)} if classes else {}
         equal(network(queries, cache), replayed(reference, x, y, queries, **options))
+
+
+@pytest.mark.parametrize("unit", [1e-36, 1e-22, 1e19, 1e25, 1e37])
+def test_targets_whose_squares_are_beyond_single_precision(unit):
+    # sdm takes them for constant ones, and then answers with their mean, NaN or far too
+    # large numbers.
+    y = (unit * torch.linspace(1, 6, 200).double()).float()[:, None]
+    mean, scale = recipe.standardization(y)
+    wide = y.double()
+    expected = (wide - wide.mean()) / wide.std(correction=0)
+    actual = ((y - mean) / scale).double()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+
+    same = torch.full((200, 1), unit)
+    mean, scale = recipe.standardization(same)
+    torch.testing.assert_close(mean, same[:1])
+    assert ((same - mean) / scale).abs().max() < 1e-3

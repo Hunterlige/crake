@@ -356,6 +356,10 @@ def standardization(x: Tensor, eps: float = 0.0) -> tuple[Tensor, Tensor]:
     mean = x.nansum(-2, keepdim=True).div_(count)
     mean.masked_fill_(mean.isnan(), 0.0)
     variance = _variance(x, mean, count)
+    if not eps and x.dtype == torch.float32 and _lost(variance, x):
+        # sdm takes such a target for a constant one.
+        mean, scale = standardization(x.double())
+        return mean.float(), scale.float().clamp_(min=torch.finfo(x.dtype).tiny)
     variance.masked_fill_(variance.isnan(), 0.0)
     scale = variance.sqrt()
     if eps:
@@ -396,6 +400,14 @@ def _finite(x: Tensor) -> tuple[Tensor, Tensor]:
 
 def _variance(x: Tensor, mean: Tensor, count: Tensor) -> Tensor:
     return x.sub(mean).square_().nansum(-2, keepdim=True).div_(count)
+
+
+def _lost(variance: Tensor, x: Tensor) -> bool:
+    """Whether numbers vary by so much or so little that their squares, or the sum of them,
+    are not in the range of the type. For 60,000 rows of float32, that is from 1e17."""
+    finfo = torch.finfo(variance.dtype)
+    small = (variance < finfo.tiny) & (x != x[:1]).any(dim=-2, keepdim=True)
+    return bool((small | ~(variance <= finfo.max)).any())
 
 
 def _is_constant(variance: Tensor, mean: Tensor, count: Tensor) -> Tensor:
