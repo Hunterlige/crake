@@ -1,11 +1,10 @@
 name: Release
 
-# Publishes a pushed tag such as v0.1.0 to PyPI. Nothing runs until the owner has
-#   1. registered this repository, `release.yml` and the environment `pypi` as a trusted
+# Publishes a pushed tag such as v0.1.0 to PyPI. Before the first, the owner has to
+#   1. register this repository, `release.yml` and the environment `pypi` as a trusted
 #      publisher of `crake` on PyPI,
-#   2. created the environment `pypi` in the repository's settings, with a required reviewer
-#      and `v*` as the only tags allowed to deploy,
-#   3. set the repository variable PYPI_PUBLISHING to `true`.
+#   2. create the environment `pypi` in the repository's settings, with a required reviewer
+#      and `v*` as the only tags allowed to deploy.
 # Started by hand, it builds and tests the files and publishes nothing.
 on:
   push:
@@ -16,7 +15,6 @@ permissions: {}
 
 jobs:
   ci:
-    if: vars.PYPI_PUBLISHING == 'true' || github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
