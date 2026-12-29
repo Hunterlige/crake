@@ -143,8 +143,9 @@ def test_regression_equals_upstream(backend, upstream_regressor, estimators, wid
     np.testing.assert_allclose(
         result.values[:, inner], expected[:, inner], rtol=0, atol=1e-3 * unit
     )
-    # The outermost quantiles lie where the density is almost 0, which magnifies rounding.
-    np.testing.assert_allclose(result.values, expected, rtol=0, atol=1e-2 * unit)
+    # The outermost quantiles lie where the density is almost 0, which magnifies rounding:
+    # on a Xeon one was off by 1.2e-2, for which 3e-5 of the probability had moved.
+    np.testing.assert_allclose(result.values, expected, rtol=0, atol=2e-2 * unit)
     np.testing.assert_allclose(result.mean(), mean, rtol=0, atol=1e-4 * unit)
 
 

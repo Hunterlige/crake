@@ -17,9 +17,10 @@ from crake.models.survivalpfn_network import Network
 from crake.survival import survival_at
 
 # For tables where float32 loses more: on the 2 context rows below, PyTorch is 1.1e-5 from
-# the network in float64. Other tables can be worse, on both paths alike: one of 10 rows had
+# the network in float64, and the loops with AVX-512 are 1.0e-5 from it and 1.5e-5 from
+# upstream. Other tables can be worse, on both paths alike: one of 10 rows had
 # errors of 6e-3 on PyTorch and 3e-3 compiled. See `test_rounding_is_like_pytorchs`.
-SHARP_ATOL = 1e-5
+SHARP_ATOL = 2e-5
 CATEGORIES = ["blue", "green", "red"]
 
 
