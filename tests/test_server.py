@@ -1136,7 +1136,9 @@ def test_sessions_take_memory_until_they_are_deleted():
             created = [await http.post("/v1/sessions", json=CREATE) for _ in range(9)]
             assert created[0].status_code == 200
             check_problem(created[-1], 503, "OVERLOADED")
-            assert (await http.delete("/v1/sessions/id-0")).status_code == 204
+            deleted = await http.delete("/v1/sessions/id-0")
+            assert deleted.status_code == 204
+            assert "content-type" not in deleted.headers
             again = await http.post("/v1/sessions", json=CREATE)
             assert again.status_code == 200
 
@@ -1797,6 +1799,47 @@ def test_headers_without_an_end_are_refused(served, start):
         except OSError:
             return  # Closed before all of it was sent.
         pytest.fail("the server read 400 KB of headers")
+
+
+def test_clients_that_never_read_are_cut_off(monkeypatch):
+    """Else a refused body would count for good, and the server could not stop."""
+    monkeypatch.setattr(server, "_GRACE_SECONDS", 0.5)
+    memories: list[server._Memory] = []
+
+    class Memory(server._Memory):
+        def __init__(self, limit: int) -> None:
+            super().__init__(limit)
+            memories.append(self)
+
+    monkeypatch.setattr(server, "_Memory", Memory)
+    # Its answer repeats the name, so that few of them fill what the client can queue.
+    body = json.dumps({"x" * 3000: 1}).encode()
+    head = "POST /v1/predictions HTTP/1.1\r\nHost: a\r\nContent-Type: application/json"
+    request = f"{head}\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body
+
+    async def run() -> None:
+        app = server.create_app(FakeEngine())
+        running = uvicorn.Server(server._config(app, "127.0.0.1", 0))
+        serving = asyncio.create_task(running.serve())
+        while not running.started:
+            await asyncio.sleep(0.01)
+        address = running.servers[0].sockets[0].getsockname()
+        with socket.socket() as client:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.setblocking(False)
+            loop = asyncio.get_running_loop()
+            await loop.sock_connect(client, address)
+            async with asyncio.timeout(30):
+                with pytest.raises(ConnectionError):
+                    while True:
+                        await loop.sock_sendall(client, request)
+                while running.server_state.tasks:
+                    await asyncio.sleep(0.01)
+                assert not memories[0]._taken
+                running.should_exit = True
+                await serving
+
+    asyncio.run(run(), loop_factory=server._new_event_loop)
 
 
 def test_command_line(monkeypatch):

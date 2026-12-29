@@ -1237,14 +1237,13 @@ def _allowed_seconds(count: int) -> float:
 class _Answer(Response):
     """An answer in parts, given up on when the client reads them too slowly."""
 
-    media_type = "application/json"
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         start = {"type": "http.response.start", "status": self.status_code}
-        await send({**start, "headers": self.raw_headers})
         content = memoryview(self.body)
         try:
             async with asyncio.timeout(_allowed_seconds(len(content))):
+                # This waits too, if the client has not read the answers before it.
+                await send({**start, "headers": self.raw_headers})
                 for at in range(0, len(content), _BYTES_PER_SEND):
                     part = bytes(content[at : at + _BYTES_PER_SEND])
                     await send(
@@ -1253,7 +1252,10 @@ class _Answer(Response):
                 # uvicorn waits for the client before a part, not after it.
                 await send({"type": "http.response.body"})
         except TimeoutError:
-            pass  # The server closes the connection, since the answer is incomplete.
+            # Closing the connection would first wait for the client to read what is
+            # queued, for good if it never does, and so would stopping the server.
+            if abort := scope.get("state", {}).get("abort"):
+                abort()
 
 
 class _Server:
@@ -1368,10 +1370,10 @@ class _Server:
                 session_id, namespace=self._namespace(request)
             )
         except ContextNotFoundError:
-            return Response(status_code=204)
+            return _Answer(status_code=204)
         await context.close()
         self._forget(session_id)
-        return Response(status_code=204)
+        return _Answer(status_code=204)
 
     async def list_models(self, _: Request) -> Response:
         data = [
@@ -1441,8 +1443,8 @@ class _Server:
         self, result: Result, query: _Query, session: _Session
     ) -> Response:
         if query.answer_bytes <= _INLINE_BYTES:
-            return _Answer(_write_answer(result, query, session))
-        return _Answer(
+            return _json(_write_answer(result, query, session))
+        return _json(
             await self._in_thread(lambda: _write_answer(result, query, session))
         )
 
@@ -1537,7 +1539,7 @@ class _RefuseWebsites:
 
 
 def _json(content: bytes) -> Response:
-    return Response(content, media_type="application/json")
+    return _Answer(content, media_type="application/json")
 
 
 def _gone() -> Response:
@@ -1548,7 +1550,7 @@ def _gone() -> Response:
 def _problem(
     status: int, code: str, detail: str, headers: Mapping[str, str] | None = None
 ) -> Response:
-    # It can repeat names from the request, and nothing waits for clients to read it.
+    # It can repeat names from the request, which may be long.
     detail = detail[:_MAX_MESSAGE_CHARACTERS]
     content = {
         "type": "about:blank",
@@ -1558,7 +1560,7 @@ def _problem(
         "code": code,
         "message": detail,
     }
-    return Response(
+    return _Answer(
         _to_json(content), status, headers, media_type="application/problem+json"
     )
 
@@ -1646,6 +1648,10 @@ class _Http(HttpToolsProtocol):
 
     _unread = 0
     """Bytes since the last of a body, or the end of a request."""
+
+    def on_message_begin(self) -> None:
+        super().on_message_begin()
+        self.scope.setdefault("state", {})["abort"] = self.transport.abort
 
     def data_received(self, data: bytes) -> None:
         self._unread += len(data)
