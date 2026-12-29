@@ -311,6 +311,18 @@ def test_num_estimators_reaches_the_model(forest):
     assert forest.specs[-1].num_estimators == 3
 
 
+def test_options_may_be_numbers_of_numpy(forest):
+    x, y = mixed_table()
+    count: Any = np.int64(3)  # What a grid search takes from np.arange.
+    regressor = CrakeRegressor(num_estimators=count).fit(x, y)
+    assert forest.specs[-1].num_estimators == 3
+    levels: Any = np.array([0.25, 0.5], np.float32)
+    np.testing.assert_array_equal(
+        regressor.predict_quantiles(x, levels),
+        regressor.predict_quantiles(x, [0.25, 0.5]),
+    )
+
+
 def test_errors_keep_their_type():
     x, y = mixed_table()
     with pytest.raises(ModelNotFoundError):

@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
 import httpx
+import numpy as np
 import pyarrow as pa
 import pyarrow.compute
 
@@ -161,7 +162,9 @@ class CrakeClient:
     def _post(self, path: str, body: dict[str, Any], half: str, rows: pa.Table) -> Any:
         """Send `rows` as the body's `half`: "context" or "predict"."""
         table = {"format": "arrow_ipc", "transport": "multipart", "part": "rows"}
-        request = json.dumps({**body, half: {"instance_table": table}})
+        request = json.dumps(
+            {**body, half: {"instance_table": table}}, default=_python_number
+        )
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, rows.schema) as writer:
             writer.write_table(rows)
@@ -291,6 +294,13 @@ def finite_floats(columns: Sequence[pa.ChunkedArray]) -> list[bool]:
     finite = pc.all(pc.is_finite(pa.chunked_array(chunks, _FLOAT64))).as_py()
     # None if there are no values at all, only nulls.
     return same if finite is not False else [False] * len(columns)
+
+
+def _python_number(value: object) -> object:
+    """For numpy's numbers, such as those of a parameter grid made with `np.arange`."""
+    if isinstance(value, np.number):
+        return value.item()
+    raise TypeError(f"{value!r} can't be sent as JSON")
 
 
 def _dtype(kind: pa.DataType) -> str:
