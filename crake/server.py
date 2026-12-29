@@ -1830,7 +1830,14 @@ def _allowed_hosts(host: str, others: Sequence[str]) -> set[str] | None:
 
 
 def _is_local(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True  # Whatever else a hosts file adds, such as macOS's old fe80::1%lo0.
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
-        return host.lower() == "localhost"
+        pass
+    # Other names can stand for this machine alone too: on Debian, its own does.
+    found = socket.getaddrinfo(
+        host, None, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+    )
+    return all(ipaddress.ip_address(at[0]).is_loopback for *_, at in found)

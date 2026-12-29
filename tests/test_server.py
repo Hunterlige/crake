@@ -1737,6 +1737,17 @@ def test_other_addresses_take_any_host_unless_told():
     assert "127.0.0.2" in (server._allowed_hosts("127.0.0.2", []) or ())
 
 
+def test_names_of_local_addresses_are_local(monkeypatch):
+    def found(host: str, *_: object, **__: object) -> list[Any]:
+        addresses = {"here": ["127.0.1.1", "::1"], "there": ["127.0.0.1", "192.0.2.1"]}
+        return [(0, 0, 0, "", (address, 0)) for address in addresses[host]]
+
+    monkeypatch.setattr(socket, "getaddrinfo", found)
+    assert server._allowed_hosts("here", []) == {*server._LOCAL_HOSTS, "here"}
+    assert server._allowed_hosts("there", []) is None
+    assert server._allowed_hosts("localhost", []) == server._LOCAL_HOSTS
+
+
 @pytest.fixture
 def served() -> Iterator[int]:
     """The port of a server that is set up as `crake serve` does it."""
