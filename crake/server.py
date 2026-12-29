@@ -88,9 +88,11 @@ DEFAULT_SESSION_TTL_SECONDS = 3600.0
 _ROWS_PER_STEP = 1024
 _BYTES_PER_STEP = 1 << 20
 _CELLS_PER_STEP = 1 << 16
-# Reading or writing this little takes the event loop some 0.1 ms, less than handing it to
-# another thread, which would also compete for the GIL with every other request.
-_INLINE_BYTES = 1 << 14
+# Reading or writing this little takes the event loop about 1 ms for 100 rows of 20
+# numbers, and up to 4 ms for a table of single digits. Another thread would compete for
+# the GIL with every other request, and each of its calls to pyarrow gives the GIL away:
+# 32 callers that sent 100 rows each then got less than a third of the answers.
+_INLINE_BYTES = 1 << 16
 _INLINE_TABLE_BYTES = 1 << 20
 """An Arrow table can stand for far more than its bytes. Larger ones go to a thread."""
 
