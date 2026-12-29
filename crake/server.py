@@ -104,6 +104,10 @@ _MAX_JSON_BYTES = 512 << 20
 _ASTRAL_MARKS = (*(bytes([lead]) for lead in range(0xF0, 0xF5)), rb"\ud", rb"\uD")
 """How JSON writes characters beyond U+FFFF, such as emoji."""
 _NAME_BYTES = 256
+_MIN_TABLE_BYTES = 16
+"""A column or note in Arrow's metadata: its offset and a table with a name."""
+_COLUMN_BYTES = 512
+"""What pyarrow holds for one, or for a column of one record batch, besides its cells."""
 _SESSION_BYTES = 16 << 10
 _CELL_BYTES = 32
 """One number in an answer, with its punctuation."""
@@ -180,6 +184,9 @@ _STATUS = {
     OverloadedError: 503,
     EngineClosedError: 503,
 }
+# From Arrow's Message.fbs and Schema.fbs.
+_SCHEMA_MESSAGE, _DICTIONARY_MESSAGE, _BATCH_MESSAGE = 1, 2, 3
+_TIMESTAMP_TYPE = 10
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
@@ -439,7 +446,7 @@ def _read_table(
         _check_columns(names, types, layout, where)
         columns = _columns_of_arrays(names, rows, types, where)
     elif form == "arrow_ipc":
-        arrow = _read_arrow(_arrow_bytes(table, body.parts, where), where)
+        arrow = _read_arrow(_arrow_bytes(table, body.parts, where), where, body.take)
         _check_columns(arrow.column_names, types, layout, where)
         columns = _columns_of_arrow(arrow, types, where, body)
     else:
@@ -697,28 +704,55 @@ def _arrow_bytes(
     raise InvalidRequestError(f"{where}.transport must be base64 or multipart")
 
 
-def _read_arrow(data: bytes, where: str) -> pa.Table:
+def _read_arrow(data: bytes, where: str, take: Callable[[int], None]) -> pa.Table:
     """The table as sent, which nothing has checked yet beyond its framing."""
     # An Arrow file is a stream between a magic number and an index.
     source = pa.py_buffer(data).slice(8 if data.startswith(b"ARROW1") else 0)
     try:
-        for message in pa.ipc.MessageReader.open_stream(source):
-            _refuse_expansion(message, where)
+        for metadata in _message_metadata(data, len(data) - source.size):
+            _refuse_expansion(metadata, where)
+            take(_metadata_bytes(metadata))
         with pa.ipc.open_stream(source) as reader:
             table = reader.read_all()
         table.column_names  # noqa: B018 - decodes the names, which can fail
-    except (pa.ArrowException, OSError, ValueError) as e:
+    except (pa.ArrowException, OSError, ValueError, IndexError, struct.error) as e:
         raise InvalidRequestError(f"{where} is not Arrow IPC: {e}") from None
     return table
 
 
+# Made once, since a table of many columns needs thousands of these.
+_read_int32 = struct.Struct("<i").unpack_from
+_read_uint32 = struct.Struct("<I").unpack_from
+_read_uint16 = struct.Struct("<H").unpack_from
+
+
+def _message_metadata(data: bytes, at: int) -> Iterator[bytes]:
+    """The metadata of each message. pyarrow's own reader copies texts out of it, which
+    is what `_metadata_bytes` has to come before."""
+    while at < len(data):
+        (size,) = struct.unpack_from("<i", data, at)
+        at += 4
+        if size == -1:  # Which Arrow writes before the size since 0.15.
+            (size,) = struct.unpack_from("<i", data, at)
+            at += 4
+        if size == 0:
+            return
+        metadata = data[at : at + size]
+        body = _flatbuffer_field(metadata, _flatbuffer_table(metadata, 0), 3)
+        length = 0 if body is None else struct.unpack_from("<q", metadata, body)[0]
+        if size < 0 or length < 0:
+            raise ValueError("a message has a negative size")
+        yield metadata
+        at += size + length
+
+
 def _flatbuffer_field(data: bytes, table: int, index: int) -> int | None:
     """Where a table's field is, or None if the field is not set."""
-    layout = table - struct.unpack_from("<i", data, table)[0]
+    layout = table - _read_int32(data, table)[0]
     slot = 4 + 2 * index
-    if slot >= struct.unpack_from("<H", data, layout)[0]:
+    if slot >= _read_uint16(data, layout)[0]:
         return None
-    offset = struct.unpack_from("<H", data, layout + slot)[0]
+    offset = _read_uint16(data, layout + slot)[0]
     return table + offset if offset else None
 
 
@@ -726,21 +760,77 @@ def _flatbuffer_table(data: bytes, reference: int | None) -> int:
     """Where the table is that `reference` points to."""
     if reference is None:
         raise ValueError("a message is incomplete")
-    return reference + struct.unpack_from("<I", data, reference)[0]
+    return reference + _read_uint32(data, reference)[0]
 
 
-def _refuse_expansion(message: pa.ipc.Message, where: str) -> None:
+def _flatbuffer_vector(data: bytes, table: int, index: int) -> tuple[int, int]:
+    """Where the elements of a table's field start, and how many there are."""
+    field = _flatbuffer_field(data, table, index)
+    if field is None:
+        return 0, 0
+    at = _flatbuffer_table(data, field)
+    return at + 4, _read_uint32(data, at)[0]
+
+
+def _metadata_bytes(data: bytes) -> int:
+    """About how much memory pyarrow takes for what a message's metadata describes.
+
+    Many fields can point to one name, or to one another, so that a megabyte could
+    stand for any amount. The numbers of tables and fields are those of Message.fbs and
+    Schema.fbs.
+    """
+    message = _flatbuffer_table(data, 0)
+    kind = _flatbuffer_field(data, message, 1)
+    fields: list[int] = []
+    notes: list[int] = []
+    described = 0
+    texts = 0
+
+    def add(tables: list[int], table: int, index: int) -> None:
+        nonlocal described
+        start, count = _flatbuffer_vector(data, table, index)
+        if not count:
+            return
+        described += count
+        # Each takes more than this to write, unless some are written once for many.
+        if described * _MIN_TABLE_BYTES > len(data):
+            raise ValueError("its schema repeats itself")
+        places = struct.unpack_from(f"<{count}I", data, start)
+        tables += [start + 4 * i + place for i, place in enumerate(places)]
+
+    add(notes, message, 4)
+    header = _flatbuffer_table(data, _flatbuffer_field(data, message, 2))
+    if kind is not None and data[kind] == _SCHEMA_MESSAGE:
+        add(fields, header, 1)
+        add(notes, header, 2)
+    elif kind is not None and data[kind] == _BATCH_MESSAGE:
+        described += _flatbuffer_vector(data, header, 1)[1]
+    while fields:
+        field = fields.pop()
+        texts += _flatbuffer_vector(data, field, 0)[1]
+        add(fields, field, 5)
+        add(notes, field, 6)
+        type_kind = _flatbuffer_field(data, field, 2)
+        if type_kind is not None and data[type_kind] == _TIMESTAMP_TYPE:
+            zone = _flatbuffer_table(data, _flatbuffer_field(data, field, 3))
+            texts += _flatbuffer_vector(data, zone, 1)[1]
+    for note in notes:
+        texts += sum(_flatbuffer_vector(data, note, index)[1] for index in (0, 1))
+    return _COLUMN_BYTES * described + 4 * texts
+
+
+def _refuse_expansion(data: bytes, where: str) -> None:
     """Refuses messages that take far more memory to read than to send.
 
     pyarrow decompresses without a limit and does not say beforehand that it will, so
     this looks into the metadata, a flatbuffer laid out by Arrow's Message.fbs.
     """
-    if message.type not in ("record batch", "dictionary"):
-        return
-    data = message.metadata.to_pybytes()
     root = _flatbuffer_table(data, 0)
+    kind = _flatbuffer_field(data, root, 1)
+    if kind is None or data[kind] not in (_DICTIONARY_MESSAGE, _BATCH_MESSAGE):
+        return
     header = _flatbuffer_table(data, _flatbuffer_field(data, root, 2))
-    if message.type == "dictionary":
+    if data[kind] == _DICTIONARY_MESSAGE:
         # Each delta makes Arrow copy the whole dictionary.
         is_delta = _flatbuffer_field(data, header, 2)
         if is_delta is not None and data[is_delta]:

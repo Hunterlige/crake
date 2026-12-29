@@ -616,6 +616,57 @@ def test_nulls_declared_as_booleans_count_as_a_byte_each():
     assert "when decoded" in check_problem(response, 422, "UNSUPPORTED_SHAPE")
 
 
+def fields_written_once(data: bytes) -> bytes:
+    # Points all fields beside each other to the first of them, at every depth.
+    metadata = data[8 : 8 + struct.unpack_from("<i", data, 4)[0]]
+    patched = bytearray(metadata)
+
+    def repeat(table: int, index: int) -> None:
+        at, count = server._flatbuffer_vector(metadata, table, index)
+        if count:
+            first = at + struct.unpack_from("<I", metadata, at)[0]
+            for slot in range(at, at + 4 * count, 4):
+                struct.pack_into("<I", patched, slot, first - slot)
+            repeat(first, 5)
+
+    message = server._flatbuffer_table(metadata, 0)
+    header = server._flatbuffer_field(metadata, message, 2)
+    repeat(server._flatbuffer_table(metadata, header), 1)
+    return data[:8] + patched + data[8 + len(metadata) :]
+
+
+def test_arrow_that_repeats_its_columns_is_refused():
+    # Arrow copies a name for each field that points to it: 1,000 fields and one name of
+    # 1 MB took 1.9 GB.
+    names = ["a" * 100_000, *map(str, range(2000))]
+    data = fields_written_once(
+        ipc(pa.schema([(n, pa.null()) for n in names]).empty_table())
+    )
+    assert set(pa.ipc.open_stream(data).schema.names) == {names[0]}
+    response = post_query(data, max_request_bytes=100 << 20)
+    assert "needs more than" in check_problem(response, 422, "UNSUPPORTED_SHAPE")
+
+    # A field can also stand for a tree of them.
+    kind: pa.DataType = pa.null()
+    for _ in range(12):
+        kind = pa.struct([("a", kind), ("b", pa.null())])
+    data = fields_written_once(ipc(pa.schema([("plan", kind)]).empty_table()))
+    assert len(data) < 10_000
+    detail = check_problem(post_query(data), 422, "INVALID_REQUEST")
+    assert "repeats itself" in detail
+
+
+def test_corrupt_arrow_metadata_is_refused():
+    # It is read before Arrow has checked it.
+    data = ipc(ARROW_QUERY.select(["plan"]))
+    for at in range(300):
+        corrupt = data[:at] + b"\x7f" + data[at + 1 :]
+        try:
+            server._read_arrow(corrupt, "table", lambda _: None)
+        except InvalidRequestError:
+            pass
+
+
 def test_a_dictionary_repeated_in_every_batch_is_refused():
     plans = pa.array([f"{i:0100}" for i in range(1000)])
     batch = pa.record_batch(
