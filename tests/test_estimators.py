@@ -13,6 +13,7 @@ from datetime import date
 from typing import Any
 
 import duckdb
+import httpx
 import numpy as np
 import pandas as pd
 import polars as pl
@@ -218,6 +219,28 @@ def test_the_client_takes_any_arrow_text():
     )
     items = session.predict(rows.drop_columns(["y"]), fields=["prediction"])
     assert [item["prediction"] for item in items] == words
+
+
+def test_large_tables_are_sent_in_pieces():
+    sent = []
+
+    class Transport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            assert isinstance(request.stream, httpx.SyncByteStream)
+            sent.append((request.headers, list(request.stream)))
+            return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    client = CrakeClient()
+    client._connections = httpx.Client(transport=Transport(), base_url=client.base_url)
+    rows = pa.table({"x": np.arange(100_000.0)})
+    client._post("/", {}, "predict", rows)
+    [(headers, pieces)] = sent
+    assert max(map(len, pieces)) <= 1 << 16
+    body = b"".join(pieces)
+    assert headers["content-length"] == str(len(body))
+    # An Arrow stream starts with these four bytes.
+    with pa.ipc.open_stream(body[body.index(b"\xff" * 4) :]) as stream:
+        assert stream.read_all().equals(rows)
 
 
 def test_large_queries_are_split_and_stay_in_order(monkeypatch):

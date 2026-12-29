@@ -183,16 +183,15 @@ class CrakeClient:
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, rows.schema) as writer:
             writer.write_table(rows)
+        # A file, which httpx sends in pieces. Bytes would go to the socket whole, and all
+        # that is left of them be copied again for every bit that it takes.
+        table_file: Any = pa.BufferReader(sink.getvalue())
         return self._send(
             "POST",
             path,
             files={
                 "request": ("request", request, "application/json"),
-                "rows": (
-                    "rows",
-                    sink.getvalue().to_pybytes(),
-                    "application/vnd.apache.arrow.stream",
-                ),
+                "rows": ("rows", table_file, "application/vnd.apache.arrow.stream"),
             },
         )
 
