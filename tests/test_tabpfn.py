@@ -471,6 +471,20 @@ def test_contexts_are_independent_and_share_the_network(backend: TabPFNBackend):
 
 
 @TASKS
+def test_leaves_the_shared_weights_alone(
+    backend: TabPFNBackend, monkeypatch: pytest.MonkeyPatch, task: Task
+):
+    network = backend._specs.model
+
+    def forbidden(*_: object, **__: object) -> None:
+        pytest.fail("a context converted the weights all contexts share")
+
+    monkeypatch.setattr(network, "_apply", forbidden)
+    fitted = backend.fit(make_spec(task), nothing)
+    backend.predict(fitted, arrow(queries()))
+
+
+@TASKS
 def test_uses_no_global_randomness(backend: TabPFNBackend, task: Task):
     spec, table = make_spec(task), queries()
 

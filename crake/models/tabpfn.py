@@ -106,6 +106,7 @@ class TabPFNBackend:
             raise CrakeError(
                 f"{model_id} needs the unsupported readout {config.REGRESSION_READOUT}"
             )
+        specs.model.float()
         self._specs = specs
         self._device = next(specs.model.parameters()).device
         n_estimators = config.N_ESTIMATORS
@@ -306,7 +307,9 @@ def _cache_context(estimator: TabPFNClassifier | TabPFNRegressor) -> None:
         models=estimator.models_,
         devices=estimator.devices_,
         dtype_byte_size=plan.dtype_byte_size,
-        force_inference_dtype=estimator.forced_inference_dtype_,
+        # The weights have the right type already. Told of it, the package would set them
+        # all to it again before every predict: some 4 ms, and a fit may be reading them.
+        force_inference_dtype=None,
         save_peak_mem=estimator.memory_saving_mode,
         autocast=estimator.use_autocast_,
         task_type=(
