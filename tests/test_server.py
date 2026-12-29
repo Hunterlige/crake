@@ -16,6 +16,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 import uvicorn
+from huggingface_hub.errors import LocalEntryNotFoundError
 
 from crake import server
 from crake.api import (
@@ -1886,3 +1887,59 @@ def test_a_port_in_use_is_noticed_before_models_load(monkeypatch, capsys):
         with pytest.raises(SystemExit):
             server.main(["tabicl-v2", "--port", port])
     assert f"port {port} is in use" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--port", "65536"],
+        ["--port", "-1"],
+        ["--port", "http"],
+        ["--threads", "0"],
+        ["--max-context-bytes", "-5"],
+        ["--max-request-bytes", "0"],
+        ["--max-body-bytes", "0"],
+    ],
+)
+def test_numbers_out_of_range_are_refused(monkeypatch, capsys, options):
+    monkeypatch.setattr(server.models, "load", lambda *_: pytest.fail("loaded"))
+    with pytest.raises(SystemExit, match="2"):
+        server.main(["tabicl-v2", *options])
+    assert f"error: argument {options[0]}: " in capsys.readouterr().err
+
+
+def test_a_host_that_is_not_here_is_noticed_before_models_load(monkeypatch, capsys):
+    monkeypatch.setattr(server.models, "load", lambda *_: pytest.fail("loaded"))
+
+    def unknown(*_: object, **__: object) -> None:
+        raise socket.gaierror(socket.EAI_NONAME, "not known")
+
+    # The second is kept for documentation, so no machine has it.
+    for host in ("no.such.host", "192.0.2.1"):
+        with monkeypatch.context() as patch:
+            if host == "no.such.host":
+                patch.setattr(socket, "getaddrinfo", unknown)
+            with pytest.raises(SystemExit, match="1"):
+                server.main(["tabicl-v2", "--host", host, "--port", "0"])
+        [error] = capsys.readouterr().err.splitlines()
+        assert host in error
+
+
+def test_one_usable_address_of_a_host_is_enough(monkeypatch):
+    local, elsewhere = (
+        (socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, 0))
+        for address in ("127.0.0.1", "192.0.2.1")
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_, **__: [elsewhere, local])
+    server._check_port("name.example", 0)
+
+
+def test_weights_that_cannot_be_downloaded_take_one_line(monkeypatch, capsys):
+    def missing(*_: object) -> None:
+        raise LocalEntryNotFoundError("a long story")
+
+    monkeypatch.setattr(server.models, "load", missing)
+    with pytest.raises(SystemExit, match="1"):
+        server.main(["tabicl-v2", "--port", "0"])
+    _, error = capsys.readouterr().err.splitlines()
+    assert "the weights of tabicl-v2 are not on this machine" in error

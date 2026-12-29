@@ -39,6 +39,7 @@ import pyarrow as pa
 import pyarrow.compute
 import python_multipart
 import uvicorn
+from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import parse_options_header
 from starlette.applications import Starlette
@@ -1674,6 +1675,24 @@ def _new_event_loop() -> asyncio.AbstractEventLoop:
     return uvloop.new_event_loop()
 
 
+def _positive(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not at least 1")
+    return value
+
+
+def _port(text: str) -> int:
+    value = int(text)
+    if not 0 <= value < 1 << 16:
+        raise argparse.ArgumentTypeError(f"{value} is not from 0 to 65535")
+    return value
+
+
+# What argparse calls them when the text is not a number.
+_positive.__name__ = _port.__name__ = "int"
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="crake serve")
     parser.add_argument(
@@ -1692,10 +1711,10 @@ def main(argv: Sequence[str] | None = None) -> None:
         "network (default: both)",
     )
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--port", type=_port, default=8000)
     parser.add_argument(
         "--threads",
-        type=int,
+        type=_positive,
         help="CPU threads for the models (default: torch's). Small predicts use fewer, "
         "and a fit and the predicts beside it share them, with at least one for each: "
         "1 can mean two busy cores",
@@ -1710,23 +1729,23 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="another name that requests may call the server by, such as a gateway's; "
         "repeat it for several (default: only local names if --host is local, else any)",
     )
-    parser.add_argument("--max-body-bytes", type=int, default=DEFAULT_MAX_BODY_BYTES)
+    parser.add_argument(
+        "--max-body-bytes", type=_positive, default=DEFAULT_MAX_BODY_BYTES
+    )
     parser.add_argument(
         "--max-request-bytes",
-        type=int,
+        type=_positive,
         default=DEFAULT_MAX_REQUEST_BYTES,
         help="memory for all requests together, as estimated (default: %(default)s)",
     )
     parser.add_argument(
         "--max-context-bytes",
-        type=int,
+        type=_positive,
         default=DEFAULT_MAX_BYTES,
         help="memory for fitted contexts, besides the weights (default: %(default)s)",
     )
     args = parser.parse_args(argv)
     if args.threads is not None:
-        if args.threads < 1:
-            parser.error("--threads must be at least 1")
         import torch
 
         torch.set_num_threads(args.threads)
@@ -1741,23 +1760,43 @@ def main(argv: Sequence[str] | None = None) -> None:
 
 def _check_port(host: str, port: int) -> None:
     """Fails before the models are loaded, and uvicorn would only fail afterwards."""
-    for family, kind, protocol, _, address in socket.getaddrinfo(
-        host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
-    ):
-        with socket.socket(family, kind, protocol) as probe:
-            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
+    try:
+        found = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE
+        )
+    except (socket.gaierror, UnicodeError) as e:
+        raise CrakeError(f"--host {host!r} is not an address here: {e}") from None
+    failures: list[OSError] = []
+    for family, kind, protocol, _, address in found:
+        try:
+            with socket.socket(family, kind, protocol) as probe:
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind(address)
-            except OSError as e:
-                if e.errno == errno.EADDRINUSE:
-                    raise CrakeError(
-                        f"port {port} is in use; choose another with --port"
-                    ) from None
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                raise CrakeError(
+                    f"port {port} is in use; choose another with --port"
+                ) from None
+            failures.append(e)
+    # A name can have an address that is not usable, such as ::1 without IPv6.
+    if len(failures) == len(found):
+        why = failures[0].strerror
+        raise CrakeError(f"can't listen on {host!r}, port {port}: {why}")
 
 
 def _load(name: str, task: Task | None) -> Backend[Any]:
     print(f"Loading {name}; the first time downloads its weights", file=sys.stderr)
-    return models.load(name, task)
+    try:
+        return models.load(name, task)
+    except LocalEntryNotFoundError:
+        raise CrakeError(
+            f"the weights of {name} are not on this machine, and Hugging Face can't be "
+            "reached for them. Check the connection, and that HF_HUB_OFFLINE is not set"
+        ) from None
+    except HfHubHTTPError as e:
+        raise CrakeError(
+            f"Hugging Face did not give the weights of {name}: {e}"
+        ) from None
 
 
 async def _serve(args: argparse.Namespace) -> None:
