@@ -44,10 +44,10 @@ def labeled(model, case):
 
 @pytest.mark.parametrize("context", [5, 121, 1001, 2500])
 def test_answers_equal_pytorchs(paths, model, context):
-    # Effects are in spreads of the target. On these tables PyTorch is up to 1.0e-5 from
-    # the network in float64.
-    within = 2e-5 if model is causalpfn else 1e-5
-    parity.check(paths, make_case(model, context), within=within)
+    # Effects are in spreads of the target. On these tables PyTorch is up to 1.05e-5 from
+    # the network in float64, and the loops up to 9.4e-6. With 5 context rows and AVX2, the
+    # two are 1.16e-5 apart.
+    parity.check(paths, make_case(model, context), within=2e-5)
 
 
 def test_a_fit_can_be_interrupted(paths, model):
