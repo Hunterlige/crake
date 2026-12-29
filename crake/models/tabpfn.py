@@ -181,6 +181,13 @@ class TabPFNBackend:
             estimator = TabPFNClassifier(**options)
         else:
             y = floats(spec.target, target)
+            with np.errstate(over="ignore", invalid="ignore"):
+                overflows = not np.isfinite(y.std())
+            # The package names infinite and missing values itself, but fails on these.
+            if overflows and np.isfinite(y).all():
+                raise InvalidRequestError(
+                    f"the values in {spec.target!r} are too large; rescale them"
+                )
             estimator = TabPFNRegressor(**options)
 
         try:

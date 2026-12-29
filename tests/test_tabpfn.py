@@ -586,6 +586,11 @@ def test_limits_and_bad_requests(backend: TabPFNBackend):
     infinite = make_table(ROWS, seed=1).assign(x=np.inf)
     with pytest.raises(InvalidRequestError, match="infinity"):
         backend.fit(make_spec(Task.REGRESSION, infinite), nothing)
+    for value, message in ((1e200, "too large"), (np.inf, "infinity")):
+        large = make_table(ROWS, seed=1)
+        large.loc[0, "value"] = value
+        with pytest.raises(InvalidRequestError, match=message):
+            backend.fit(make_spec(Task.REGRESSION, large), nothing)
 
     fitted = backend.fit(make_spec(Task.CLASSIFICATION), nothing)
     with pytest.raises(InvalidRequestError, match="infinity"):
