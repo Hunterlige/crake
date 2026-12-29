@@ -6,7 +6,7 @@ backend-path = ["native"]
 
 [project]
 name = "crake"
-version = "0.0.0"
+version = "0.1.0"
 description = "An inference engine for tabular foundation models"
 readme = "README.md"
 requires-python = ">=3.13"
@@ -48,6 +48,7 @@ crake = "crake.cli:main"
 Repository = "https://github.com/Hunterlige/crake"
 Documentation = "https://github.com/Hunterlige/crake/blob/main/API.md"
 Issues = "https://github.com/Hunterlige/crake/issues"
+Changelog = "https://github.com/Hunterlige/crake/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # Pinned to a minor release, since the backend uses private functions. The weights are for non-commercial use, and download only after accepting Prior Labs' terms.

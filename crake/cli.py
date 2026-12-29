@@ -3,6 +3,7 @@
 import argparse
 import sys
 from collections.abc import Sequence
+from importlib.metadata import version
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -12,6 +13,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     parser = argparse.ArgumentParser(
         prog="crake", description="An inference engine for tabular foundation models."
+    )
+    parser.add_argument(
+        "--version", action="version", version=f"crake {version('crake')}"
     )
     commands = parser.add_subparsers(metavar="command", required=True)
     commands.add_parser("serve", help="serve models over HTTP")

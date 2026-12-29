@@ -6,7 +6,7 @@ Crake is early software, and nobody outside the project has audited it. This pag
 
 Report it privately to <denis.lusson@gmail.com>, not in a public issue.
 
-Please include the version, what an attacker can do, and the smallest request or program that shows it. Only the latest version gets fixes.
+Please include the version (`crake --version`), what an attacker can do, and the smallest request or program that shows it. Only the latest version gets fixes.
 
 ## Whom the server trusts
 
