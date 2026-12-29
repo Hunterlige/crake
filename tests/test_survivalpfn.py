@@ -185,15 +185,13 @@ def test_released_model_matches_upstream(released, rows, queries, width):
 
 
 @pytest.mark.weights
-@pytest.mark.parametrize("case", ["censored", "observed", "same time", "zero time"])
+@pytest.mark.parametrize("case", ["observed", "same time", "zero time"])
 def test_released_model_matches_upstream_on_degenerate_labels(released, case):
     backend, upstream = released
     x = matrix(110)
     time, event = outcomes(x)
     time, event = time[:100], event[:100]
     match case:
-        case "censored":
-            event[:] = 0
         case "observed":
             event[:] = 1
         case "same time":
@@ -207,6 +205,19 @@ def test_released_model_matches_upstream_on_degenerate_labels(released, case):
     assert np.isfinite(result.probabilities).all()
     atol = SHARP_ATOL if case == "same time" else 1e-6
     assert_matches(result, upstream.predict_event_distribution(x[100:]), atol=atol)
+
+
+@pytest.mark.weights
+@pytest.mark.parametrize("events", [0, 3, 9, 15])
+def test_rare_events_leave_survival_high(released, events):
+    backend, _ = released
+    rng = np.random.default_rng(0)
+    x, time = rng.normal(size=(1000, 4)), rng.uniform(2, 10, size=1000)
+    event = np.arange(1000) < events
+    fitted = backend.fit(numerical_context(x, time, event), proceed)
+    query = pa.table({f"f{i}": column for i, column in enumerate(x[-20:].T)})
+    # Upstream clips the indicator of fewer than 10 events, and answers about 0.6.
+    assert survival_at(backend.predict(fitted, query), [5]).min() > 0.95
 
 
 @pytest.mark.weights

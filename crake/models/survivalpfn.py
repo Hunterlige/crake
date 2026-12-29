@@ -7,6 +7,11 @@ The layers run compiled where `crake.native` can, and on PyTorch elsewhere.
 Answers equal upstream's up to rounding, except for tables of more than 99 features whose
 rank is below 99. Upstream then feeds the network components that are only rounding noise,
 and its own answers change from fit to fit; `_Reduction` drops them.
+
+They also differ where fewer than about 1 row in 100 has the event, or fewer than that are
+censored. Upstream then clips the rare value of the event indicator as an outlier, so its
+network can't tell the two apart, and it predicts as if nearly every row had the event.
+`_Scaling` keeps the indicator.
 """
 
 # Adapted from SurvivalPFN (Apache-2.0) and rewritten; see THIRD_PARTY_NOTICES.md.
@@ -153,7 +158,11 @@ class _Scaling:
         cutoff = _OUTLIER_SIGMAS * masked_std(x, present)
         inliers = present & (cutoff >= torch.abs(x - center))
         cutoff = _OUTLIER_SIGMAS * masked_std(x, inliers)
-        return cls(mean, std, center - cutoff, center + cutoff)
+        low, high = center - cutoff, center + cutoff
+        # The event indicator: a rare value is no outlier. Bounded all the same, since
+        # without any event its deviation is 0, and a query's 1 is far from the mean.
+        low[..., 0], high[..., 0] = -_OUTLIER_SIGMAS, _OUTLIER_SIGMAS
+        return cls(mean, std, low, high)
 
     def apply(self, x: Tensor) -> Tensor:
         x = torch.clip((x - self.mean) / self.std, self.low, self.high)
