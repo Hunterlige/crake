@@ -1046,6 +1046,42 @@ def test_cancelled_work_that_has_not_started_never_runs():
     run(test())
 
 
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_a_fit_cancelled_before_its_turn_frees_its_rows_at_once(no_gc, one_shot):
+    async def test():
+        model = FakeModel()
+        engine = LocalEngine([model])
+        gate = Gate()
+        model.during_fit = lambda *_: gate()
+        [running] = await start(engine.fit(spec()))
+        await gate.arrival()
+        context = spec((7.0,))
+        rows = weakref.ref(context.rows)
+        [doomed, equal, other] = await start(
+            *(
+                engine.predict(context, query(1.0), namespace="n")
+                if one_shot
+                else engine.fit(context, namespace="n")
+                for _ in range(2)
+            ),
+            engine.fit(spec((8.0,)), namespace="n"),
+        )
+        del context
+        doomed.cancel()
+        await asyncio.wait([doomed])
+        assert rows() is not None  # The equal one still needs it.
+        equal.cancel()
+        await asyncio.wait([equal])
+        del doomed, equal
+        await until(lambda: rows() is None)
+        gate.open()
+        await asyncio.gather(running, other)
+        assert len(model.fits) == 2
+        await engine.close()
+
+    run(test())
+
+
 def test_a_context_evicted_after_its_waiting_predict_was_cancelled():
     async def test():
         model = FakeModel(nbytes=10)

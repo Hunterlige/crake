@@ -438,6 +438,7 @@ class LocalEngine:
     def _close_held(self, entry: _Entry) -> None:
         with self._wake:
             self._unlink(entry)
+            self._drop_unwanted_fit(entry)
             self._to_release.append(entry)
             self._wake.notify()
 
@@ -449,6 +450,7 @@ class LocalEngine:
                 request.cancelled = True
                 if request in entry.waiting:
                     entry.waiting.remove(request)
+                self._drop_unwanted_fit(entry)
                 if entry.closed and not entry.waiting:
                     self._to_release.append(entry)
                     self._wake.notify()
@@ -497,6 +499,16 @@ class LocalEngine:
         self._held.pop(entry.id, None)
         if entry.key is not None and self._reusable.get(entry.key) is entry:
             del self._reusable[entry.key]
+
+    def _drop_unwanted_fit(self, entry: _Entry) -> None:
+        """At once, since a fit that waits for its turn holds the rows of its context."""
+        queue = self._fits.get(entry.namespace)
+        if entry.wanted or queue is None or entry not in queue:
+            return
+        self._unlink(entry)
+        queue.remove(entry)
+        if not queue:
+            del self._fits[entry.namespace]
 
     def _fit_is_due(self) -> bool:
         if self._fitting is None:
@@ -740,9 +752,6 @@ class LocalEngine:
             entry = queue.popleft()
             if not queue:
                 del self._fits[namespace]
-            if not entry.wanted:
-                self._unlink(entry)
-                return
             self._last_fitted = namespace
         spec, entry.spec = entry.spec, None
         assert spec is not None
