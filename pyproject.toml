@@ -48,7 +48,6 @@ crake = "crake.cli:main"
 Repository = "https://github.com/Hunterlige/crake"
 Documentation = "https://github.com/Hunterlige/crake/blob/main/API.md"
 Issues = "https://github.com/Hunterlige/crake/issues"
-Changelog = "https://github.com/Hunterlige/crake/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 # Pinned to a minor release, since the backend uses private functions. The weights are for non-commercial use, and download only after accepting Prior Labs' terms.
