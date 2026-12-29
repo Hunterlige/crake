@@ -35,6 +35,21 @@ def test_queries_use_the_codes_of_the_context():
     )
 
 
+@pytest.mark.parametrize("names", [["n1", "n2"], ["n2", "n1"], ["n1", "n2", "other"]])
+@pytest.mark.parametrize("chunks", [1, 2])
+@pytest.mark.parametrize("kind", [pa.float64(), pa.float32()])
+def test_numbers_are_read_alike_together_and_one_by_one(names, chunks, kind):
+    encoder = FeatureEncoder.fit(context(n1=[1.0], n2=[1.0]))
+    # Cut from a longer table.
+    cells = pa.array([9, 0.5, None, float("nan")], kind, from_pandas=False)
+    rows = pa.table({"n1": [9.0, 1, 2, 3], "n2": cells, "other": ["a"] * 4})
+    rows = pa.concat_tables([rows.select(names).slice(1)] * chunks)
+    encoded = encoder.encode(rows)
+    expected = np.array([[1, 0.5], [2, np.nan], [3, np.nan]] * chunks)
+    np.testing.assert_array_equal(encoded, expected)
+    assert encoded.flags.writeable
+
+
 def test_boolean_categories():
     encoder = FeatureEncoder.fit(context(c=[True, False]))
     assert encoder.encode(pa.table({"c": [True]})).tolist() == [[1.0]]

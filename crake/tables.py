@@ -52,6 +52,20 @@ def floats(name: str, column: pa.ChunkedArray) -> npt.NDArray[np.float64]:
     return values.to_numpy(zero_copy_only=False)
 
 
+def _all_floats(rows: pa.Table) -> npt.NDArray[np.float64] | None:
+    """What `floats` reads from every column, if all are float64 and in one piece.
+
+    It is one call to pyarrow. One for each column takes longer, and lets go of the GIL
+    each time, for which a server's other threads wait.
+    """
+    if not all(kind == _FLOAT64 for kind in rows.schema.types):
+        return None
+    batches = rows.to_batches()
+    if len(batches) != 1:
+        return None
+    return batches[0].to_tensor(null_to_nan=True).to_numpy()
+
+
 def classes_and_codes(
     name: str, column: pa.ChunkedArray
 ) -> tuple[tuple[str, ...], npt.NDArray[np.int64]]:
@@ -103,9 +117,13 @@ class FeatureEncoder:
         """[rows, features]: numbers as they are, categories as codes, and NaN for a
         missing value or a category the context never had."""
         # Read once: pyarrow builds the list anew each time.
-        present = set(rows.column_names)
+        names = rows.column_names
+        present = set(names)
         if missing := [n for n in self.features if n not in present]:
             raise InvalidRequestError(f"rows are missing columns {missing}")
+        only_numbers = not self.categories and names == [*self.features]
+        if only_numbers and (numbers := _all_floats(rows)) is not None:
+            return numbers
         out = np.empty((rows.num_rows, len(self.features)), dtype=np.float64)
         for i, name in enumerate(self.features):
             column = rows.column(name)
