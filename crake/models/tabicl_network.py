@@ -311,7 +311,11 @@ def load(task: Task) -> TabICLNetwork:
     classified = task is Task.CLASSIFICATION
     kind = "classifier" if classified else "regressor"
     path = hf_hub_download(REPO, f"tabicl-{kind}-v2-20260212.ckpt", revision=REVISION)
-    weights = torch.load(path, map_location="cpu", weights_only=True)["state_dict"]
+    # Mapped, since the loops copy the large weights into another layout. The originals, which
+    # PyTorch needs for more classes than outputs, are then the file's pages: the system can
+    # drop them when memory is short, and several servers share them.
+    checkpoint = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
+    weights = checkpoint["state_dict"]
     weights = rename(weights, _NAMES)
     if classified:
         # A linear layer of a class' indicator, as an embedding.
