@@ -101,6 +101,8 @@ _JSON_COSTS = {b",": 32, b"[": 64, b"{": 256, b'"': 32}
 """Python's memory for the numbers, arrays, objects and strings these stand for."""
 _MAX_JSON_BYTES = 512 << 20
 """Decoding this much takes seconds."""
+_MAX_LONG_ARRAYS = 8
+"""How deep arrays longer than a step may nest. Each level scans a step in vain."""
 _ASTRAL_MARKS = (*(bytes([lead]) for lead in range(0xF0, 0xF5)), rb"\ud", rb"\uD")
 """How JSON writes characters beyond U+FFFF, such as emoji."""
 _NAME_BYTES = 256
@@ -204,6 +206,7 @@ class _Decoder(json.JSONDecoder):
 
     def __init__(self) -> None:
         super().__init__(parse_constant=_refuse_constant)
+        self._depth = 0
         self._scan_in_c: Any = vars(self)["scan_once"]
         self.parse_array = self._parse_array
         scanner: Any = json.scanner
@@ -212,7 +215,15 @@ class _Decoder(json.JSONDecoder):
     def _parse_array(
         self, text_and_start: tuple[str, int], *_: object
     ) -> tuple[list[Any], int]:
-        text, start = text_and_start
+        if self._depth == _MAX_LONG_ARRAYS:
+            raise RecursionError
+        self._depth += 1
+        try:
+            return self._parse_elements(*text_and_start)
+        finally:
+            self._depth -= 1
+
+    def _parse_elements(self, text: str, start: int) -> tuple[list[Any], int]:
         values: list[Any] = []
         read = _Window(text, self._scan_in_c, self.scan_once)
         end = _end_of_space(text, start)

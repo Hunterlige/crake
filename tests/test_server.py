@@ -925,6 +925,17 @@ def test_json_is_read_as_the_standard_library_does(text):
 # Answers
 
 
+def test_long_arrays_may_not_nest_deeply(monkeypatch):
+    # 4 MB nested 200 deep took 25 s to read, since each level scans a step in vain.
+    monkeypatch.setattr(server, "_BYTES_PER_STEP", 1000)
+    for depth, cells in ((5, 1000), (200, 10)):
+        text = "[" * depth + "1," * cells + "1" + "]" * depth
+        assert server._read_json(f'{{"a": {text}}}'.encode())["a"] == json.loads(text)
+    text = "[" * 20 + "1," * 1000 + "1" + "]" * 20
+    with pytest.raises(InvalidRequestError, match="nested too deeply"):
+        server._read_json(f'{{"a": {text}}}'.encode())
+
+
 def test_labels_keep_their_type():
     payload = changed(
         CLASSIFICATION,
