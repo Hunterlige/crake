@@ -269,6 +269,19 @@ def test_sessions_are_released_with_their_estimator():
         client._post(path, {}, "predict", rows)
 
 
+def test_releasing_a_session_leaves_the_shared_connections_alone():
+    # The garbage collector may do it while this thread holds their lock.
+    client = CrakeClient()
+    x, y = mixed_table()
+    classifier = CrakeClassifier(client=client).fit(x, y)
+    path = f"/v1/sessions/{classifier._session.id}/predictions"
+    rows = classifier._context.drop_columns(["y"])
+    client._http.close()
+    del classifier
+    with pytest.raises(ContextNotFoundError):
+        CrakeClient()._post(path, {}, "predict", rows)
+
+
 def test_releasing_a_session_does_not_wait_for_a_server_that_hangs(monkeypatch):
     monkeypatch.setattr("crake.client._RELEASE_TIMEOUT_SECONDS", 0.1)
     with socket.create_server(("127.0.0.1", 0)) as silent:

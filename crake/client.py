@@ -103,6 +103,8 @@ class CrakeClient:
         headers = {"Accept-Encoding": "identity"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
+        # Shared with the clients of `_release`, since it takes some 15 ms to make.
+        self._tls = httpx.create_ssl_context()
         return httpx.Client(
             base_url=self.base_url,
             timeout=self.timeout_seconds,
@@ -113,6 +115,7 @@ class CrakeClient:
                 max_keepalive_connections=20,
                 keepalive_expiry=_IDLE_SECONDS,
             ),
+            verify=self._tls,
         )
 
     def __repr__(self) -> str:
@@ -193,21 +196,17 @@ class CrakeClient:
             },
         )
 
-    def _send(
-        self, method: str, path: str, *, timeout: float | None = None, **content: Any
-    ) -> Any:
+    def _send(self, method: str, path: str, **content: Any) -> Any:
         try:
-            return self._exchange(method, path, timeout, content)
+            return self._exchange(method, path, content)
         except httpx.ConnectError as e:
             raise api.CrakeError(
                 f"no server answers at {self.base_url} ({e}). Check the address, or "
                 "start one: crake serve kumo-tabular-small"
             ) from None
 
-    def _exchange(
-        self, method: str, path: str, timeout: float | None, content: dict[str, Any]
-    ) -> Any:
-        timeout = self.timeout_seconds if timeout is None else timeout
+    def _exchange(self, method: str, path: str, content: dict[str, Any]) -> Any:
+        timeout = self.timeout_seconds
         deadline = time.monotonic() + timeout
         with self._http.stream(method, path, timeout=timeout, **content) as response:
             if response.headers.get("content-encoding", "identity") != "identity":
@@ -232,13 +231,20 @@ class CrakeClient:
 
     def _release(self, session_id: str) -> None:
         # Best effort: the server may be gone, or have expired the session already.
+        # On a connection of its own: the garbage collector may call this in the middle of
+        # a request, while its thread holds the lock of the shared ones.
         try:
-            self._send(
-                "DELETE",
-                f"/v1/sessions/{session_id}",
-                timeout=_RELEASE_TIMEOUT_SECONDS,
-            )
-        except (httpx.HTTPError, api.CrakeError, RuntimeError):
+            with (
+                httpx.Client(
+                    base_url=self._http.base_url,
+                    timeout=_RELEASE_TIMEOUT_SECONDS,
+                    headers=self._http.headers,
+                    verify=self._tls,
+                ) as http,
+                http.stream("DELETE", f"/v1/sessions/{session_id}"),
+            ):
+                pass
+        except (httpx.HTTPError, RuntimeError):
             pass
 
 
