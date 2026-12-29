@@ -255,11 +255,11 @@ def test_long_contexts_do_not_lengthen_the_work_between_checkpoints(
     if loops:
         fit = loops.fit
 
-        def counted_fit(layer, rows, x, *args):
+        def counted_fit(layer, jobs, x, *args):
             nonlocal work
             # The first layer's rows have no layer before to read.
-            work += 8 * len(rows) * len(x) if layer else 0
-            fit(layer, rows, x, *args)
+            work += 8 * 32 * len(jobs) * x.shape[1] if layer else 0
+            fit(layer, jobs, x, *args)
 
         monkeypatch.setattr(loops, "fit", counted_fit)
 
@@ -305,7 +305,7 @@ def test_fit_can_be_interrupted(backend):
             )
 
     fitted = backend.fit(classes, reenter)
-    assert calls >= 2 * len(plain.keys)
+    assert calls >= len(plain.keys)
     np.testing.assert_array_equal(
         backend.predict(fitted, queries).probabilities, expected
     )
@@ -313,7 +313,7 @@ def test_fit_can_be_interrupted(backend):
     class Abandoned(Exception):
         pass
 
-    for stop in (1, 2, 40, calls):
+    for stop in (1, 2, calls // 2, calls):
         remaining = stop
 
         def abandon():

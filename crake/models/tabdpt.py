@@ -39,7 +39,7 @@ from crake.api import (
 from crake.backend import Checkpoint
 from crake.models import tabdpt_network
 from crake.models.tabdpt_network import Layer, TabDPTNetwork
-from crake.native import few_rows_threads, fit_units
+from crake.native import few_rows_threads
 from crake.native import tabdpt as native
 from crake.tables import FeatureEncoder, classes_and_codes, count_classes, floats
 from crake.weights import store_by_column
@@ -190,19 +190,34 @@ class TabDPTBackend:
         values = tuple(torch.empty(shape) for _ in self._layers)
         scale = first.scale(rows)
 
-        done = 0
-        for order, target in zip(orders, targets, strict=True):
-            x = self._embed(inputs[:, order])
-            for labels_in_pass in target:
+        embedded = (
+            self._embed(inputs[:, order])
+            for order, target in zip(orders, targets, strict=True)
+            for _ in target
+        )
+        if self._loops:
+            x = torch.empty(passes, rows, first.width)
+            for one, state in zip(embedded, x, strict=True):
+                torch.cat([self._model.thinking_embed, one], out=state)
+            cache = self._loops.cache(keys, values, scale)
+            target = torch.cat(targets)
+            for i in range(len(self._layers)):
+                labels_in_layer = self._encode_labels(i, target)
+                for unit in self._loops.fit_units(cache):
+                    self._loops.fit(i, unit, x, labels_in_layer, cache)
+                    checkpoint()
+        else:
+            for i, (one, target) in enumerate(
+                zip(embedded, torch.cat(targets), strict=True)
+            ):
                 self._run_context(
-                    x,
-                    labels_in_pass,
-                    [k[done] for k in keys],
-                    [v[done] for v in values],
+                    one,
+                    target,
+                    [k[i] for k in keys],
+                    [v[i] for v in values],
                     scale,
                     checkpoint,
                 )
-                done += 1
         return TabDPTFitted(
             encoder=encoder,
             columns=columns,
@@ -284,6 +299,14 @@ class TabDPTBackend:
         x = F.linear(inputs, weight, encoder.bias)
         return F.layer_norm(x, x.shape[-1:])
 
+    def _encode_labels(self, layer: int, target: Tensor) -> Tensor:
+        """[..., thinking and context rows, label width]: 0 for the thinking rows."""
+        if target.is_floating_point():
+            y = self._model.reg_y_encoders[layer](target[..., None])
+        else:
+            y = self._model.cls_y_encoders[layer](target)
+        return F.pad(y, (0, 0, len(self._model.thinking_embed), 0))
+
     def _run_context(
         self,
         embedded: Tensor,
@@ -295,20 +318,9 @@ class TabDPTBackend:
     ) -> None:
         # Writes one pass's keys and values, each [heads, rows, channels], in place.
         model = self._model
-        thinking = len(model.thinking_embed)
         x = torch.cat([model.thinking_embed, embedded])
-        cache = self._loops.cache(keys, values, scale) if self._loops else None
         for i, layer in enumerate(self._layers):
-            if target.is_floating_point():
-                y = model.reg_y_encoders[i](target[:, None])
-            else:
-                y = model.cls_y_encoders[i](target)
-            y = torch.cat([y.new_zeros(thinking, y.shape[1]), y])
-            if self._loops and cache:
-                for unit in fit_units(len(x), len(x)):
-                    self._loops.fit(i, unit, x, y, cache)
-                    checkpoint()
-                continue
+            y = self._encode_labels(i, target)
             for part in _blocks(len(x)):
                 h = layer.attn_norm(x[part])
                 k = layer.k_norm(_heads(layer, layer.k_proj(h)))

@@ -1,14 +1,20 @@
 """TabDPT's layers in Rust: `native/src/tabdpt.rs`, whose structs these mirror."""
 
 import ctypes
-import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import torch
 from torch import Tensor
 
 from crake.models.tabdpt_network import Layer
-from crake.native import by_input, library, pointer, pointers, unsupported
+from crake.native import by_input, library, pointer, pointers, units, unsupported
+
+_FIT_ROWS = 32
+"""Context rows per job of a fit, as in Rust."""
+_PAIRS_PER_THREAD = 1 << 21
+"""Pairs of a row and a row it reads, per thread and unit of a fit: 10 to 20 ms."""
+_JOBS_PER_THREAD = 16
+"""The most per unit: with few rows to read, the rest of a job takes most of its time."""
 
 
 class _Layer(ctypes.Structure):
@@ -102,16 +108,16 @@ class TabDPTLoops:
         self, keys: Sequence[Tensor], values: Sequence[Tensor], scale: float
     ) -> Cache:
         """What a context keeps of every layer. It holds the tensors' addresses, so they
-        must outlive it. A fit writes them one pass at a time, without the first axis."""
+        must outlive it."""
         if not len(keys) == len(values) == self._net.depth:
             raise ValueError(f"{len(keys)} layers of keys, {len(values)} of values")
-        *passes, heads, rows, channels = values[0].shape
+        passes, heads, rows, channels = values[0].shape
         if heads * channels != self._width or heads != self._heads:
             raise ValueError(f"{heads} heads of {channels} channels")
         return Cache(
-            keys=pointers(keys, *passes, heads, channels, rows),
-            values=pointers(values, *passes, heads, rows, channels),
-            passes=math.prod(passes),
+            keys=pointers(keys, passes, heads, channels, rows),
+            values=pointers(values, passes, heads, rows, channels),
+            passes=passes,
             rows=rows,
             scale=scale,
         )
@@ -127,29 +133,40 @@ class TabDPTLoops:
             ctypes.c_size_t(torch.get_num_threads()),
         )
 
-    def fit(
-        self, layer: int, rows: range, x: Tensor, labels: Tensor, cache: Cache
-    ) -> None:
-        """Bring some rows of one pass to `layer`, and store their keys and values.
+    def fit_units(self, cache: Cache) -> Iterator[range]:
+        """Splits a layer's jobs into parts for `fit`. Those of all passes are shared
+        together, since a pass alone can have fewer jobs than there are threads."""
+        pairs = _FIT_ROWS * cache.rows
+        most = min(_JOBS_PER_THREAD, _PAIRS_PER_THREAD // pairs)
+        return units(_jobs(cache), most)
 
-        `x` [context rows, width] is every row's state, updated in place. All rows must
-        have reached the layer before, whose keys and values these read. `labels`
-        [context rows, label width] are the encoded labels for this layer.
+    def fit(
+        self, layer: int, jobs: range, x: Tensor, labels: Tensor, cache: Cache
+    ) -> None:
+        """Bring some rows to `layer`, and store their keys and values.
+
+        `x` [passes, context rows, width] is every row's state, updated in place. All rows
+        must have reached the layer before, whose keys and values these read. `labels`
+        [passes, context rows, label width] are the encoded labels for this layer.
         """
-        if not (0 <= rows.start <= rows.stop <= cache.rows and rows.step == 1):
-            raise ValueError(f"{rows} of {cache.rows} context rows")
-        if cache.passes != 1 or not 0 <= layer < self._net.depth:
-            raise ValueError(f"layer {layer} of {cache.passes} passes")
+        if not (0 <= jobs.start <= jobs.stop <= _jobs(cache) and jobs.step == 1):
+            raise ValueError(f"{jobs} of {_jobs(cache)} jobs")
+        if not 0 <= layer < self._net.depth:
+            raise ValueError(f"layer {layer} of {self._net.depth}")
         self._fit(
             ctypes.byref(self._net),
             ctypes.byref(cache),
             ctypes.c_size_t(layer),
-            ctypes.c_size_t(rows.start),
-            ctypes.c_size_t(len(rows)),
-            ctypes.c_void_p(pointer(x, cache.rows, self._width)),
-            ctypes.c_void_p(pointer(labels, cache.rows, self._label)),
+            ctypes.c_size_t(jobs.start),
+            ctypes.c_size_t(len(jobs)),
+            ctypes.c_void_p(pointer(x, cache.passes, cache.rows, self._width)),
+            ctypes.c_void_p(pointer(labels, cache.passes, cache.rows, self._label)),
             ctypes.c_size_t(torch.get_num_threads()),
         )
+
+
+def _jobs(cache: Cache) -> int:
+    return cache.passes * -(-cache.rows // _FIT_ROWS)
 
 
 def load(layers: Sequence[Layer]) -> TabDPTLoops | None:
