@@ -263,7 +263,12 @@ def _column(
 ) -> pa.ChunkedArray:
     """Numbers as float64 and categories as their own type, or cast to `dtype`."""
     kind = values.type
-    column = plain(values)
+    try:
+        column = plain(values)
+    except pa.ArrowNotImplementedError:  # Intervals, as categories of pandas.cut.
+        raise ValueError(
+            f"column {name!r} holds {kind}, which models can't read"
+        ) from None
     if pa.types.is_temporal(column.type):
         raise ValueError(f"column {name!r} holds dates; convert it to numbers")
     if dtype is None:

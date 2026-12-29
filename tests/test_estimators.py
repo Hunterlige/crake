@@ -486,6 +486,16 @@ def test_columns_models_cannot_read_are_named(values):
         CrakeClassifier().fit(pl.DataFrame({"a": [1, 2], "odd": values}), [0, 1])
 
 
+def test_intervals_are_named():
+    x = pd.DataFrame({"a": [1, 2, 3], "odd": pd.cut([1, 2, 3], 3)})
+    with pytest.raises(ValueError, match="'odd' holds .*interval"):
+        CrakeClassifier().fit(x, [0, 1, 0])
+    query = x.assign(odd=[1.0, 2.0, 3.0])
+    classifier = CrakeClassifier().fit(query, [0, 1, 0])
+    with pytest.raises(ValueError, match="'odd' holds .*interval"):
+        classifier.predict(x)
+
+
 def test_the_client_works_without_pandas():
     code = (
         "import sys\n"
