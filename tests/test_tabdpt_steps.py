@@ -1,5 +1,8 @@
 """TabDPT's network against its authors' package, without its weights."""
 
+import subprocess
+import sys
+
 import numpy as np
 import pyarrow as pa
 import pytest
@@ -8,6 +11,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("tabdpt")
 
 import parity
+from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 from tabdpt.model import TabDPTModel
 from tabdpt.utils import normalize_data, pad_x
@@ -19,7 +23,7 @@ from crake.api import (
     RegressionResult,
     Task,
 )
-from crake.models.tabdpt import TabDPTBackend
+from crake.models.tabdpt import TabDPTBackend, _known_means, _standardization
 from crake.models.tabdpt_network import TabDPTNetwork
 
 CLASSES, BINS, FEATURES = 5, 30, 12
@@ -112,3 +116,32 @@ def test_the_network_equals_upstream(task: Task, compiled: bool):
         expected = (outputs[:, CLASSES:].softmax(-1) * centers).sum(-1)
     assert np.ptp(actual, axis=0).max() > 0.01
     np.testing.assert_allclose(actual, expected.numpy(), rtol=0, atol=2e-5)
+
+
+@pytest.mark.filterwarnings("ignore:overflow", "ignore:invalid value")
+@pytest.mark.parametrize("rows", [2, 9, 200, 3000])
+def test_columns_are_standardized_as_scikit_learn_does(rows: int):
+    draws = np.random.default_rng(rows)
+    x = draws.normal(size=(rows, 60)) * 10.0 ** draws.integers(-160, 150, 60)
+    x[:, :20] = draws.normal(size=(rows, 20)) + 10.0 ** draws.integers(0, 17, 20)
+    x[:, 20:25] = 0.1  # Its mean is rounded, so its variance is not 0.
+    x[:, 25] = 0.0
+    x[:, 26] = 1e308  # The sum overflows.
+    x[draws.random(x.shape) < 0.2] = np.nan
+    x[:, 27] = np.nan
+
+    means = _known_means(x)
+    np.testing.assert_array_equal(means, SimpleImputer().fit(x).statistics_)
+    kept = np.flatnonzero(~np.isnan(means))
+    assert 27 not in kept and len(kept) >= 40
+    filled = np.where(np.isnan(x), means, x).take(kept, axis=1)
+    expected = StandardScaler().fit(filled)
+    mean, scale = _standardization(filled)
+    np.testing.assert_array_equal(mean, expected.mean_)
+    np.testing.assert_array_equal(scale, expected.scale_)
+    np.testing.assert_array_equal((filled - mean) / scale, expected.transform(filled))
+
+
+def test_the_model_does_not_import_scikit_learn():
+    code = "import sys, crake.models.tabdpt; sys.exit('sklearn' in sys.modules)"
+    subprocess.run([sys.executable, "-c", code], check=True)

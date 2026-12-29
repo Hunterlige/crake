@@ -23,8 +23,6 @@ import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler
 from torch import Tensor
 
 from crake.api import (
@@ -400,16 +398,17 @@ def _finite(encoded: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
 def _fit_columns(
     encoded: npt.NDArray[np.float64], max_inputs: int, seed: int
 ) -> tuple[Columns, Tensor]:
-    means = cast(npt.NDArray[np.float64], SimpleImputer().fit(encoded).statistics_)
+    means = _known_means(encoded)
     kept = np.flatnonzero(~np.isnan(means))
     if not len(kept):
         raise InvalidRequestError("every feature is null or too large in the context")
-    fill, scaler = means[kept], StandardScaler()
+    fill = means[kept]
     # Row-major, as upstream's callers pass it: numpy's rounding depends on the layout, and
     # the principal components of a short or noisy table magnify it into other answers.
     x = encoded.take(kept, axis=1)
-    x = scaler.fit_transform(np.where(np.isnan(x), fill, x))
-    inputs = torch.from_numpy(x).float()
+    x = np.where(np.isnan(x), fill, x)
+    mean, scale = _standardization(x)
+    inputs = torch.from_numpy((x - mean) / scale).float()
     projection = None
     if len(kept) > max_inputs:
         if not inputs.isfinite().all():
@@ -422,8 +421,8 @@ def _fit_columns(
     columns = Columns(
         kept=kept,
         fill=fill,
-        mean=cast(npt.NDArray[np.float64], scaler.mean_),
-        scale=cast(npt.NDArray[np.float64], scaler.scale_),
+        mean=mean,
+        scale=scale,
         projection=projection,
         clip=clip,
         center=center,
@@ -431,6 +430,31 @@ def _fit_columns(
         clip_again=_clip_bounds(normalized),
     )
     return columns, columns.normalize(inputs)
+
+
+# Upstream uses scikit-learn for these two. They give its numbers to the last bit, without
+# its import, which took longer than reading the weights.
+
+
+def _known_means(x: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """`SimpleImputer`'s: of each column's values, NaN where there are none or their sum
+    overflows."""
+    means = np.ma.mean(np.ma.masked_array(x, np.isnan(x)), axis=0)
+    return np.ma.filled(means, np.nan)
+
+
+def _standardization(
+    x: npt.NDArray[np.float64],
+) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    """`StandardScaler`'s mean and scale, which is 1 for a column that is constant but for
+    rounding."""
+    rows, eps = len(x), np.finfo(np.float64).eps
+    mean = x.sum(axis=0) / rows
+    distances = x - mean
+    rounding = distances.sum(axis=0) ** 2 / rows
+    variance = ((distances**2).sum(axis=0) - rounding) / rows
+    constant = variance <= rows * eps * variance + (rows * mean * eps) ** 2
+    return mean, np.where(constant, 1.0, np.sqrt(variance))
 
 
 def _random_order(count: int, seed: int) -> Tensor:
