@@ -4,6 +4,7 @@
 //! Like Accelerate and OpenMP, none of this survives a `fork` without an `exec`.
 
 use crate::blas;
+use crate::cpu::FEW_ROWS_THREADS;
 use crate::ops::MAX_ROWS;
 #[cfg(target_arch = "aarch64")]
 use crate::ops::TOGETHER;
@@ -273,11 +274,51 @@ pub fn share_queries(
     scratch: impl Fn(usize) -> usize,
     job: impl Fn(Queries, Scratch) + Sync,
 ) {
+    let teams = most_teams(threads, passes, rows);
+    share_queries_of(teams, threads, passes, rows, scratch, job);
+}
+
+/// Teams of `share_queries`.
+pub fn most_teams(threads: usize, passes: usize, rows: usize) -> usize {
+    // Reading a pass's keys is worth a thread even for one row.
+    threads.min((passes * rows / MIN_ROWS).max(passes)).max(1)
+}
+
+/// Teams for a network whose crews share every step between `heads` heads, for
+/// `share_queries_of`. On x86, a thread that takes few rows through the network mostly waits
+/// for the keys and weights, which its crew would read once. On a Xeon 6438M with 5,000
+/// context rows, 96 rows took 50 ms with 8 threads and take 30, and with 16 threads 34 and 19.
+pub fn teams_with_crews(threads: usize, heads: usize, passes: usize, rows: usize) -> usize {
+    /// From so many rows on, a thread does as well alone.
+    const ENOUGH: usize = 32;
+    /// Rows that make up for a team's reading.
+    const TEAM_ROWS: usize = 64;
+    let most = most_teams(threads, passes, rows);
+    if passes * rows >= ENOUGH * threads {
+        return most;
+    }
+    let fewest = (passes * rows / TEAM_ROWS)
+        .max(passes)
+        .max(threads.div_ceil(FEW_ROWS_THREADS));
+    // No thread is left over, and none of a crew has more heads than the others: 2 crews of 6
+    // took a quarter longer than 12 threads alone.
+    (fewest..most)
+        .find(|teams| threads.is_multiple_of(*teams) && heads.is_multiple_of(threads / teams))
+        .unwrap_or(most)
+}
+
+/// `share_queries` with so many teams, which have as many threads each.
+pub fn share_queries_of(
+    teams: usize,
+    threads: usize,
+    passes: usize,
+    rows: usize,
+    scratch: impl Fn(usize) -> usize,
+    job: impl Fn(Queries, Scratch) + Sync,
+) {
     if passes * rows == 0 {
         return;
     }
-    // Reading a pass's keys is worth a thread even for one row.
-    let teams = threads.min((passes * rows / MIN_ROWS).max(passes)).max(1);
     let block = block_of_rows(teams, passes, rows);
     let blocks = rows.div_ceil(block);
     share(teams, passes * blocks, scratch(block), |j, scratch| {
@@ -464,6 +505,31 @@ mod tests {
             #[cfg(target_arch = "x86_64")]
             assert_eq!(block_of_rows(teams, passes, rows), block);
             assert!(block_of_rows(teams, passes, rows) <= MAX_ROWS, "{block}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn few_rows_have_crews_and_many_a_thread_each() {
+        for (threads, passes, rows, teams) in [
+            (1, 1, 1, 1),
+            (8, 1, 1, 1),
+            (8, 1, 32, 1),
+            (8, 1, 96, 1),
+            (8, 1, 128, 2),
+            (8, 1, 200, 4),
+            (8, 1, 256, 8),
+            (12, 1, 96, 3),
+            (16, 1, 32, 2),
+            (16, 1, 256, 4),
+            (32, 1, 32, 2),
+            (8, 4, 1, 4),
+            (8, 5, 1, 5),
+            (8, 5, 40, 8),
+            (8, 16, 1, 8),
+        ] {
+            let got = teams_with_crews(threads, 8, passes, rows);
+            assert_eq!(got, teams, "{threads} threads, {passes} x {rows} rows");
         }
     }
 

@@ -20,7 +20,9 @@ use crate::kernels::softmax_row;
 use crate::kumo_recipe::Column;
 use crate::ops::*;
 use crate::sdm::{Block, Rotation};
-use crate::team::{Crew, Scratch, Shared, share, share_queries, with_crew};
+use crate::team::{
+    Crew, Scratch, Shared, most_teams, share, share_queries_of, teams_with_crews, with_crew,
+};
 use std::f32::consts::LOG2_E;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::AcqRel};
@@ -594,7 +596,26 @@ static ENDED: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether predicts follow each other without a pause, or a pause does not matter: on a Xeon,
 /// 8 threads took a third of one thread's time after 30 ms too.
 fn is_busy() -> bool {
-    cfg!(target_arch = "x86_64") || ENDED.lock().unwrap().is_some_and(|t| t.elapsed() < PAUSE)
+    cfg!(target_arch = "x86_64") || follows_another()
+}
+
+fn follows_another() -> bool {
+    ENDED.lock().unwrap().is_some_and(|t| t.elapsed() < PAUSE)
+}
+
+/// Teams for `rows` query rows. Larger ones pay on x86 where predicts follow each other: after
+/// 20 ms, 96 rows that read 1,000 took a third longer with them. In a wide table, most of the
+/// time goes to its cells, which read no context rows.
+fn teams(threads: usize, rows: usize, cache: &Cache) -> usize {
+    /// Context rows per column from which the keys are worth reading together.
+    const LONG: usize = 32;
+    let crews = cfg!(target_arch = "x86_64") && cache.rows >= LONG * cache.columns;
+    if crews && follows_another() {
+        let heads = unsafe { (*cache.row).heads };
+        teams_with_crews(threads, heads, cache.passes, rows)
+    } else {
+        most_teams(threads, cache.passes, rows)
+    }
 }
 
 /// Answers query rows x [rows, features], numbers and category codes with NaN where there is
@@ -627,7 +648,8 @@ pub unsafe extern "C" fn kumo_predict_rows(
     };
     let scratch = |n: usize| n * (cache.columns + net.row_width) + needs(n);
     let helper = Shared::new(needs);
-    share_queries(
+    share_queries_of(
+        teams(threads, rows, cache),
         threads,
         cache.passes,
         rows,
