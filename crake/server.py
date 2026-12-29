@@ -123,6 +123,8 @@ _MAX_ANSWER_BYTES = 128 << 20
 _MAX_REQUEST_ID_CHARACTERS = 1000
 _MAX_MESSAGE_CHARACTERS = 2000
 
+_ONE_THREAD_BYTES = 1 << 20
+"""Bodies and answers up to this size share one thread. Larger ones could hold it up."""
 _MAX_PARTS = 16
 _MAX_SHARING = 8
 _BYTES_PER_SEND = 1 << 16
@@ -1398,7 +1400,10 @@ class _Server:
         self._memory = memory
         self._shares: dict[str, _Share] = {}
         """What each session keeps besides its fitted context."""
-        self._readers = ThreadPoolExecutor(thread_name_prefix="crake-http")
+        # More threads would not be faster, since they compete for the GIL: with one for
+        # each of 32 callers, JSON of 1,000 rows took three times as long.
+        self._reader = ThreadPoolExecutor(1, thread_name_prefix="crake-http")
+        self._large_readers = ThreadPoolExecutor(thread_name_prefix="crake-http-large")
 
     async def predict(self, request: Request) -> Response:
         namespace = self._namespace(request)
@@ -1411,7 +1416,7 @@ class _Server:
             return spec, session, _read_query(parsed, session)
 
         async def answer() -> Response:
-            spec, session, query = await self._in_thread(read)
+            spec, session, query = await self._in_thread(read, len(body[0]))
             result = await self._engine.predict(spec, query.rows, namespace=namespace)
             return await self._written(result, query, session)
 
@@ -1425,7 +1430,7 @@ class _Server:
             return _read_context(self._read(request, body, _CONTEXT_FIELDS))
 
         async def fit() -> Response:
-            spec, session = await self._in_thread(read)
+            spec, session = await self._in_thread(read, len(body[0]))
             share = _Share(self._memory)
             try:
                 share.take(_session_bytes(session))
@@ -1476,7 +1481,9 @@ class _Server:
                     # It may only be too large to read here. The thread starts over.
                     share.release(down_to=taken)
             if query is None:
-                query = await self._in_thread(lambda: read(self._max_body_bytes))
+                query = await self._in_thread(
+                    lambda: read(self._max_body_bytes), len(body[0])
+                )
             result = await context.predict(query.rows)
             if session_id in self._sessions:
                 self._last_used[session_id] = time.monotonic()
@@ -1567,13 +1574,18 @@ class _Server:
         if query.answer_bytes <= _INLINE_BYTES:
             return _json(_write_answer(result, query, session))
         return _json(
-            await self._in_thread(lambda: _write_answer(result, query, session))
+            await self._in_thread(
+                lambda: _write_answer(result, query, session), query.answer_bytes
+            )
         )
 
-    async def _in_thread[T](self, work: Callable[[], T]) -> T:
-        """Unlike `asyncio.to_thread`, it does not leave running work behind when
+    async def _in_thread[T](self, work: Callable[[], T], size: int) -> T:
+        """Do `work` on so many bytes in a thread.
+
+        Unlike `asyncio.to_thread`, it does not leave running work behind when
         cancelled: the memory that work holds would no longer be counted."""
-        job = self._readers.submit(work)
+        small = size <= _ONE_THREAD_BYTES
+        job = (self._reader if small else self._large_readers).submit(work)
         waiting = asyncio.wrap_future(job)
         try:
             return await asyncio.shield(waiting)

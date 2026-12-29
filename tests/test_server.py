@@ -1268,7 +1268,7 @@ def test_a_client_that_leaves_waits_for_the_work_it_started():
             started.set()
             finish.wait()
 
-        working = asyncio.create_task(app._in_thread(work))
+        working = asyncio.create_task(app._in_thread(work, 1))
         await asyncio.to_thread(started.wait)
         working.cancel()
         done, _ = await asyncio.wait({working}, timeout=0.05)
@@ -1277,6 +1277,26 @@ def test_a_client_that_leaves_waits_for_the_work_it_started():
         assert not done
         with pytest.raises(asyncio.CancelledError):
             await working
+
+    asyncio.run(run())
+
+
+def test_large_requests_do_not_hold_up_the_others():
+    async def run() -> None:
+        app = server._Server(FakeEngine(), None, 1, None, server._Memory(1))
+        finish = threading.Event()
+        size = server._ONE_THREAD_BYTES + 1
+        large = [asyncio.create_task(app._in_thread(finish.wait, size)) for _ in "ab"]
+        try:
+            async with asyncio.timeout(10):
+                names = [
+                    await app._in_thread(lambda: threading.current_thread().name, 1)
+                    for _ in range(3)
+                ]
+        finally:
+            finish.set()
+        assert len(set(names)) == 1
+        assert await asyncio.gather(*large) == [True, True]
 
     asyncio.run(run())
 
