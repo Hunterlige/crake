@@ -1,5 +1,5 @@
 [build-system]
-requires = ["uv_build>=0.12.17,<0.13"]
+requires = ["uv_build>=0.14.0,<0.15"]
 # uv_build, plus the compiled loops where they can be built.
 build-backend = "build_crake"
 backend-path = ["native"]
