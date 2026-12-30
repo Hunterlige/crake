@@ -13,7 +13,7 @@ A fast inference engine for tabular foundation models, which predict from a tabl
 </p>
 
 <p align="center">
-  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="https://github.com/Hunterlige/crake#benchmarks">Details</a>.</i>
+  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="https://github.com/Hunterlige/crake/blob/main/bench/README.md">Details</a>.</i>
 </p>
 
 - ⚡️ About 5x faster predictions than `sdm`
@@ -51,12 +51,85 @@ X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
 clf = CrakeClassifier(client=CrakeClient("http://127.0.0.1:8000"))
 clf.fit(X_train, y_train)  # fits the table once, on the server
 print(clf.score(X_test, y_test))
-print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
+print(clf.predict_proba(X_test[:5]).round(3))  # sends five rows and reuses the fit
+```
+
+It prints the accuracy, then the probability of each class for five rows. The last digits may differ on your machine:
+
+```text
+0.993006993006993
+[[1.    0.   ]
+ [0.012 0.988]
+ [0.    1.   ]
+ [0.007 0.993]
+ [0.001 0.999]]
 ```
 
 `X` and `y` can be polars, pandas, DuckDB or pyarrow tables too.
 
 The server has no authentication, and listens on localhost only. Before others may use it, put a [gateway](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md#gateway) in front.
+
+### Without a server
+
+The engine also runs inside a Python program. It is async, takes pyarrow tables, and needs the type of each column:
+
+```python
+import asyncio
+
+import pyarrow as pa
+
+from crake import models
+from crake.api import ColumnType, ContextSpec, Task
+from crake.engine import LocalEngine
+
+customers = pa.table(
+    {
+        "age": [25, 47, 22, 60],
+        "plan": ["free", "pro", None, "pro"],
+        "churned": ["yes", "no", "yes", "no"],
+    }
+)
+new = pa.table({"age": [31, 58], "plan": ["free", "pro"]})
+
+
+async def main():
+    engine = LocalEngine([models.load("kumo-tabular-small")])
+    spec = ContextSpec(
+        model="kumo-tabular-small",
+        task=Task.CLASSIFICATION,
+        rows=customers,
+        target="churned",
+        features={"age": ColumnType.NUMERICAL, "plan": ColumnType.CATEGORICAL},
+    )
+    async with await engine.fit(spec) as context:
+        result = await context.predict(new)
+    print(result.labels())
+    print(result.probabilities.round(3))
+    await engine.close()
+
+
+asyncio.run(main())
+```
+
+```text
+['yes', 'no']
+[[0.211 0.789]
+ [0.979 0.021]]
+```
+
+The columns of the probabilities follow `result.classes`, here `no` and `yes`. [API.md](https://github.com/Hunterlige/crake/blob/main/API.md#engine-api) has the rest of the engine's API.
+
+## Examples
+
+All on small tables, to run from a clone of this repository:
+
+| | Shows | Needs |
+| --- | --- | --- |
+| [churn_polars.py](https://github.com/Hunterlige/crake/blob/main/examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
+| [quantiles.py](https://github.com/Hunterlige/crake/blob/main/examples/quantiles.py) | a range for each prediction | the server above |
+| [sessions.sh](https://github.com/Hunterlige/crake/blob/main/examples/sessions.sh) | HTTP with curl | the server above |
+| [survival.py](https://github.com/Hunterlige/crake/blob/main/examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
+| [toy_model.py](https://github.com/Hunterlige/crake/blob/main/examples/toy_model.py) | a model of your own | nothing more |
 
 ## Models
 
@@ -80,45 +153,6 @@ The server enforces these limits on labeled rows and features, but a table may n
 | [Deployment](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md) | Sessions, memory, threads, gateways, several replicas |
 | [Security](https://github.com/Hunterlige/crake/blob/main/SECURITY.md) | What the server defends against, what it leaves to you, and how to report a problem |
 | [Adding a model](https://github.com/Hunterlige/crake/blob/main/docs/adding-a-model.md) | A tiny model from start to finish |
-
-Examples, all on small tables, to run from a clone of this repository:
-
-| | Shows | Needs |
-| --- | --- | --- |
-| [churn_polars.py](https://github.com/Hunterlige/crake/blob/main/examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
-| [quantiles.py](https://github.com/Hunterlige/crake/blob/main/examples/quantiles.py) | a range for each prediction | the server above |
-| [sessions.sh](https://github.com/Hunterlige/crake/blob/main/examples/sessions.sh) | HTTP with curl | the server above |
-| [survival.py](https://github.com/Hunterlige/crake/blob/main/examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
-| [toy_model.py](https://github.com/Hunterlige/crake/blob/main/examples/toy_model.py) | a model of your own | nothing more |
-
-## Benchmarks
-
-<!-- benchmarks: every benchmark figure of the project is in this section, or in the chart and list at the top. Replace the table's together, from one run of bench/benchmark.py. -->
-
-One run on 2026-12-28: Apple M4 Max, macOS 15.7, torch 2.16, 2 threads, tables of 1,000 rows from `adult`, medians over 3 processes. Times are in milliseconds.
-
-| | First fit | 1 row | 256 rows | 8 callers, requests/s | Slowest 1 row during a fit | That fit | Peak memory, MiB |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Kumo-Tabular small**, 1 estimator | | | | | | | |
-| `sdm` | 292 | 6.4 | 74 | 152 | 292 | 286 | 1,263 |
-| Crake | 132 | 1.4 | 22 | 2,173 | 1.8 | 192 | 900 |
-| **TabICL v2**, 8 estimators | | | | | | | |
-| `tabicl` | 2,257 | 21 | 452 | 49 | 2,244 | 2,223 | 3,951 |
-| `sdm` | 1,847 | 24 | 455 | 39 | 1,864 | 1,842 | 4,171 |
-| `tabctx` | 2,312 | 27 | 464 | 186 | 60 | 2,481 | 3,839 |
-| Crake | 883 | 4.3 | 168 | 787 | 7.8 | 1,753 | 3,045 |
-| **TabDPT 1.3**, 1 estimator | | | | | | | |
-| `tabdpt` | 1.3 | 305 | 357 | 3.2 | 314 | 1.6 | 867 |
-| `tabctx` | 1.3 | 300 | 356 | 26 | 300 | 1.5 | 864 |
-| Crake | 206 | 3.0 | 32 | 1,110 | 4.3 | 340 | 1,590 |
-
-- **One caller:** faster than the libraries that keep the context (`sdm`, and `tabicl` with its cache on), in fits and in predictions. TabDPT's library keeps nothing: its fit does almost no work, and every prediction runs the whole table again.
-- **Several callers:** the libraries are not servers and run here behind a lock. [tabctx](https://github.com/VectorInstitute/tabctx) is the only other engine compared here. Crake serves about four times its requests on TabICL.
-- **During a fit:** Crake keeps predictions fast by slowing the fit, up to two times.
-
-**Memory of one fitted context**, with 1,000 rows, 10 numerical features and each model's default estimators: 1,064 MiB for TabDPT, which has 8, and 51 to 59 MiB for Kumo-Tabular small and large, TabICL, SurvivalPFN and CausalPFN, which have 1.
-
-Three runs do not settle differences of a few percent. Not measured: GPUs, x86 processors, larger tables, HTTP. [bench/](https://github.com/Hunterlige/crake/blob/main/bench/README.md) has the method, its limits, and the command to repeat it.
 
 ## License
 

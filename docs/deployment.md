@@ -33,7 +33,7 @@ Plan for four parts:
 - `--max-request-bytes` (2 GiB) for the bodies and answers of all requests together. This is an estimate, not a hard limit;
 - what a fit or a large predict needs while it runs. Nothing limits this, so test with your largest table and set a memory limit on the process or container.
 
-The README lists [the size of one context](../README.md#benchmarks) for most models. For your own, fit it without the engine (`spec` is a `ContextSpec`, see [API.md](../API.md#engine-api)):
+With 1,000 rows, 10 numerical features and each model's default estimators, one fitted context takes 1,064 MiB for TabDPT, which has 8, and 51 to 59 MiB for Kumo-Tabular small and large, TabICL, SurvivalPFN and CausalPFN, which have 1. For your own, fit it without the engine (`spec` is a `ContextSpec`, see [API.md](../API.md#engine-api)):
 
 ```python
 from crake import models
