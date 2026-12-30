@@ -60,7 +60,7 @@ The server has no authentication, and listens on localhost only. Before others m
 
 ### Without a server
 
-The engine also runs inside a Python program. It is async, and needs the type of each column. Tables can be pandas, polars, DuckDB or pyarrow here too:
+The engine also runs inside a Python program. It is async, and needs the type of each column. Tables can be pandas, polars, DuckDB or pyarrow here too. This example needs `pip install pandas`:
 
 ```python
 import asyncio
