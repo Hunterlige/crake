@@ -40,6 +40,10 @@ crake serve kumo-tabular-small
 Then, in another terminal:
 
 ```python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["crake"]
+# ///
 from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
 
@@ -60,9 +64,11 @@ The server has no authentication, and listens on localhost only. Before others m
 
 ### Without a server
 
-The engine also runs inside a Python program. It is async, and needs the type of each column. Tables can be pandas, polars, DuckDB or pyarrow here too. This example needs `pip install pandas`:
-
 ```python
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["crake", "pandas"]
+# ///
 import asyncio
 
 from sklearn.datasets import load_breast_cancer
