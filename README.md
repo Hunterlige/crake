@@ -1,6 +1,6 @@
-[![PyPI](https://img.shields.io/pypi/v/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
+[![PyPI](https://img.shields.io/pypi/v/crake)](https://pypi.org/project/crake/)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache_2.0-blue)](https://github.com/Hunterlige/crake/blob/main/LICENSE)
-[![Python versions](https://img.shields.io/pypi/pyversions/crake?cacheSeconds=3600)](https://pypi.org/project/crake/)
+[![Python versions](https://img.shields.io/pypi/pyversions/crake)](https://pypi.org/project/crake/)
 [![CI](https://github.com/Hunterlige/crake/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Hunterlige/crake/actions/workflows/ci.yml)
 
 
