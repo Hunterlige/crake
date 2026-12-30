@@ -51,18 +51,7 @@ X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
 clf = CrakeClassifier(client=CrakeClient("http://127.0.0.1:8000"))
 clf.fit(X_train, y_train)  # fits the table once, on the server
 print(clf.score(X_test, y_test))
-print(clf.predict_proba(X_test[:5]).round(3))  # sends five rows and reuses the fit
-```
-
-It prints the accuracy, then the probability of each class for five rows. The last digits may differ on your machine:
-
-```text
-0.993006993006993
-[[1.    0.   ]
- [0.012 0.988]
- [0.    1.   ]
- [0.007 0.993]
- [0.001 0.999]]
+print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 ```
 
 `X` and `y` can be polars, pandas, DuckDB or pyarrow tables too.
@@ -71,53 +60,43 @@ The server has no authentication, and listens on localhost only. Before others m
 
 ### Without a server
 
-The engine also runs inside a Python program. It is async, takes pyarrow tables, and needs the type of each column:
+The engine also runs inside a Python program. It is async, and needs the type of each column. Tables can be pandas, polars, DuckDB or pyarrow here too:
 
 ```python
 import asyncio
 
-import pyarrow as pa
+from sklearn.datasets import load_breast_cancer
+from sklearn.model_selection import train_test_split
 
 from crake import models
 from crake.api import ColumnType, ContextSpec, Task
 from crake.engine import LocalEngine
 
-customers = pa.table(
-    {
-        "age": [25, 47, 22, 60],
-        "plan": ["free", "pro", None, "pro"],
-        "churned": ["yes", "no", "yes", "no"],
-    }
-)
-new = pa.table({"age": [31, 58], "plan": ["free", "pro"]})
-
 
 async def main():
-    engine = LocalEngine([models.load("kumo-tabular-small")])
+    data = load_breast_cancer(as_frame=True)
+    names = data.feature_names.tolist()
+    train, test = train_test_split(data.frame, random_state=0)
+
+    model = "kumo-tabular-small"
     spec = ContextSpec(
-        model="kumo-tabular-small",
+        model=model,
         task=Task.CLASSIFICATION,
-        rows=customers,
-        target="churned",
-        features={"age": ColumnType.NUMERICAL, "plan": ColumnType.CATEGORICAL},
+        rows=train,
+        target="target",
+        features=dict.fromkeys(names, ColumnType.NUMERICAL),
     )
-    async with await engine.fit(spec) as context:
-        result = await context.predict(new)
-    print(result.labels())
-    print(result.probabilities.round(3))
-    await engine.close()
+    async with (
+        LocalEngine([models.load(model)]) as engine,
+        await engine.fit(spec) as context,
+    ):
+        result = await context.predict(test[names])
+    print(result.labels()[:5])
+    print(result.probabilities[:5])
 
 
 asyncio.run(main())
 ```
-
-```text
-['yes', 'no']
-[[0.211 0.789]
- [0.979 0.021]]
-```
-
-The columns of the probabilities follow `result.classes`, here `no` and `yes`. [API.md](https://github.com/Hunterlige/crake/blob/main/API.md#engine-api) has the rest of the engine's API.
 
 ## Examples
 

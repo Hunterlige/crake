@@ -26,7 +26,6 @@ queries = pa.table({"age": [31], "plan": ["pro"]})
 
 
 async def main():
-    engine = LocalEngine([models.load("kumo-tabular-small")])
     spec = ContextSpec(
         model="kumo-tabular-small",
         task=Task.CLASSIFICATION,
@@ -36,14 +35,14 @@ async def main():
         num_estimators=16,
     )
 
-    async with await engine.fit(spec, namespace="org_1") as context:
-        result = await context.predict(queries)
-        print(result.labels(), result.probabilities)
+    async with LocalEngine([models.load("kumo-tabular-small")]) as engine:
+        async with await engine.fit(spec, namespace="org_1") as context:
+            result = await context.predict(queries)
+            print(result.labels(), result.probabilities)
 
-    # One call, no handle.
-    result = await engine.predict(spec, queries, namespace="org_1")
-    print(result.labels())
-    await engine.close()
+        # One call, no handle.
+        result = await engine.predict(spec, queries, namespace="org_1")
+        print(result.labels())
 
 
 asyncio.run(main())
@@ -82,7 +81,7 @@ clf.fit(X_train, y_train)  # fits the table once, on the server
 clf.predict_proba(X_test)  # sends only the new rows
 ```
 
-`CrakeRegressor` adds `predict_quantiles`. Both work in pipelines and cross-validation, and take text, categories and missing values as they are. Tables may come from polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule interface, and none of them but pyarrow has to be installed. A polars `LazyFrame` has to be collected first. The engine API takes a `pyarrow.Table`, which `pa.table(df)` makes of any of these. Survival and treatment effects have no estimator yet.
+`CrakeRegressor` adds `predict_quantiles`. Both work in pipelines and cross-validation, and take text, categories and missing values as they are. Tables may come from polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule interface, and none of them but pyarrow has to be installed. A polars `LazyFrame` has to be collected first. The engine API takes the same tables, but no arrays. Survival and treatment effects have no estimator yet.
 
 - **Model:** the server's first model unless `model=` names one.
 - **Address and key:** `CRAKE_BASE_URL` and `CRAKE_API_KEY`, unless given to the client. The key is never saved with an estimator.

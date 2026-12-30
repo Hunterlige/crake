@@ -84,14 +84,43 @@ class EngineClosedError(CrakeError):
 # Requests
 
 
+class ArrowTable(Protocol):
+    """A table of polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule
+    interface."""
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
+
+
+def as_table(rows: ArrowTable) -> pa.Table:
+    if isinstance(rows, pa.Table):
+        return rows
+    try:
+        return pa.table(rows)
+    except (pa.ArrowException, TypeError, ValueError) as e:
+        raise InvalidRequestError(f"the rows can't be read as a table: {e}") from e
+
+
+class _Rows:
+    """A field that takes any `ArrowTable` and holds a `pyarrow.Table`."""
+
+    def __get__(self, spec: object, owner: type | None = None) -> pa.Table:
+        if spec is None:
+            raise AttributeError  # Tells dataclass that the field has no default.
+        return spec.__dict__["rows"]
+
+    def __set__(self, spec: object, rows: ArrowTable) -> None:
+        spec.__dict__["rows"] = as_table(rows)
+
+
 @dataclass(frozen=True, kw_only=True, eq=False)
 class ContextSpec:
     """Everything a fit depends on: specs with equal contents fit the same context."""
 
     model: str
     task: Task
-    rows: pa.Table
-    """The labeled rows: every feature, and the target with no nulls."""
+    rows: _Rows = _Rows()
+    """The labeled rows, in any `ArrowTable`: every feature, and the target with no
+    nulls."""
     target: str
     """The label, the value, the time (survival) or the outcome (treatment effect)."""
     features: Mapping[str, ColumnType]
@@ -287,7 +316,7 @@ class Context(Protocol):
     @property
     def summary(self) -> ContextSummary: ...
 
-    async def predict(self, rows: pa.Table) -> Result:
+    async def predict(self, rows: ArrowTable) -> Result:
         """Predict `rows`, which hold every feature; other columns are ignored.
 
         The answer for a row does not depend on the other rows or requests it is
@@ -343,7 +372,7 @@ class Engine(Protocol):
         ...
 
     async def predict(
-        self, spec: ContextSpec, rows: pa.Table, *, namespace: str | None = None
+        self, spec: ContextSpec, rows: ArrowTable, *, namespace: str | None = None
     ) -> Result:
         """Fit and predict in one call, for callers that hold no context.
 

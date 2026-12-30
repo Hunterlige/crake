@@ -137,16 +137,15 @@ async def main() -> None:
         features={"petal": ColumnType.NUMERICAL, "color": ColumnType.CATEGORICAL},
     )
     queries = _flowers(200, seed=1)
-    engine = LocalEngine([ToyBackend()])
-    try:
-        async with await engine.fit(spec) as context:
-            together = await context.predict(queries)
-            # In turn, since the engine would merge queries that wait together.
-            alone = [
-                await context.predict(queries.slice(i, 1)) for i in range(len(queries))
-            ]
-    finally:
-        await engine.close()
+    async with (
+        LocalEngine([ToyBackend()]) as engine,
+        await engine.fit(spec) as context,
+    ):
+        together = await context.predict(queries)
+        # In turn, since the engine would merge queries that wait together.
+        alone = [
+            await context.predict(queries.slice(i, 1)) for i in range(len(queries))
+        ]
 
     assert isinstance(together, ClassificationResult)
     right = np.array(together.labels()) == queries.column("species").to_numpy()

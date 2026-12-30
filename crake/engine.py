@@ -25,6 +25,7 @@ import numpy as np
 import pyarrow as pa
 
 from crake.api import (
+    ArrowTable,
     ClassificationResult,
     ColumnType,
     ContextNotFoundError,
@@ -42,6 +43,7 @@ from crake.api import (
     Timing,
     TooLargeError,
     TreatmentEffectResult,
+    as_table,
 )
 from crake.backend import Backend, Foresees, SharesFewRows
 
@@ -229,7 +231,7 @@ class LocalContext:
     def summary(self) -> ContextSummary:
         return self._entry.summary
 
-    async def predict(self, rows: pa.Table) -> Result:
+    async def predict(self, rows: ArrowTable) -> Result:
         return await self._engine._predict_held(self._entry, rows)
 
     async def close(self) -> None:
@@ -389,7 +391,7 @@ class LocalEngine:
         return LocalContext(self, entry)
 
     async def predict(
-        self, spec: ContextSpec, rows: pa.Table, *, namespace: str | None = None
+        self, spec: ContextSpec, rows: ArrowTable, *, namespace: str | None = None
     ) -> Result:
         backend, spec = self._resolve(spec)
         request = _request(rows, spec.features, self._max_query_rows)
@@ -426,7 +428,13 @@ class LocalEngine:
             self._wake.notify()
         await asyncio.to_thread(self._worker.join)
 
-    async def _predict_held(self, entry: _Entry, rows: pa.Table) -> Result:
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.close()
+
+    async def _predict_held(self, entry: _Entry, rows: ArrowTable) -> Result:
         request = _request(rows, entry.summary.features, self._max_query_rows)
         with self._wake:
             self._check_open()
@@ -923,26 +931,27 @@ def _summary(spec: ContextSpec) -> ContextSummary:
 
 
 def _request(
-    rows: pa.Table, features: Mapping[str, ColumnType], max_rows: int
+    rows: ArrowTable, features: Mapping[str, ColumnType], max_rows: int
 ) -> _Request:
-    if rows.num_rows == 0:
+    table = as_table(rows)
+    if table.num_rows == 0:
         raise InvalidRequestError("there are no rows to predict")
-    if rows.num_rows > max_rows:
+    if table.num_rows > max_rows:
         raise TooLargeError(
-            f"one request can ask about {max_rows} rows, not {rows.num_rows}; "
+            f"one request can ask about {max_rows} rows, not {table.num_rows}; "
             "send several"
         )
-    present = [name for name in rows.column_names if name in features]
+    present = [name for name in table.column_names if name in features]
     if missing := features.keys() - present:
         raise InvalidRequestError(f"rows are missing columns {sorted(missing)}")
     if len(present) > len(features):
         raise InvalidRequestError("rows name a feature twice")
     return _Request(
         # Requests that differ only in the rest can now merge.
-        rows=rows.select([*features]).replace_schema_metadata(None),
+        rows=table.select([*features]).replace_schema_metadata(None),
         reply=_Reply(asyncio.get_running_loop().create_future()),
         submitted=monotonic(),
-        size=rows.num_rows,
+        size=table.num_rows,
     )
 
 

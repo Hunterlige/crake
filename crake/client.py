@@ -6,7 +6,7 @@ import re
 import time
 import weakref
 from collections.abc import Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any
 
 import httpx
 import numpy as np
@@ -14,6 +14,7 @@ import pyarrow as pa
 import pyarrow.compute
 
 from crake import api
+from crake.api import ArrowTable
 from crake.tables import plain
 
 # pyarrow generates its compute functions at import, so type checkers can't see them.
@@ -42,13 +43,6 @@ _FLOAT64 = pa.float64()
 _FEW_CELLS = 1 << 16
 # It goes into paths, so another one could lead the client's key to another endpoint.
 _is_session_id = re.compile(r"(?!\.+$)[\w.~:=-]{1,256}", re.ASCII).fullmatch
-
-
-class ArrowTable(Protocol):
-    """A table of polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule
-    interface."""
-
-    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object: ...
 
 
 class CrakeClient:

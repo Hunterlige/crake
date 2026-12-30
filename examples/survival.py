@@ -43,12 +43,11 @@ async def main() -> None:
         features={"heat": ColumnType.NUMERICAL},
     )
     heat = np.array([0.1, 0.5, 0.9])
-    engine = LocalEngine([models.load("survivalpfn-v0.1")])
-    try:
-        async with await engine.fit(spec) as context:
-            result = await context.predict(pa.table({"heat": heat}))
-    finally:
-        await engine.close()
+    async with (
+        LocalEngine([models.load("survivalpfn-v0.1")]) as engine,
+        await engine.fit(spec) as context,
+    ):
+        result = await context.predict(pa.table({"heat": heat}))
 
     assert isinstance(result, SurvivalResult)
     medians = survival.median(result)

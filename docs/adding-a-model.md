@@ -90,7 +90,8 @@ The toy calls `checkpoint()` between the settings it tries. A transformer calls 
 An engine takes any backend, registered or not:
 
 ```python
-engine = LocalEngine([ToyBackend()])
+async with LocalEngine([ToyBackend()]) as engine:
+    ...
 ```
 
 ```bash

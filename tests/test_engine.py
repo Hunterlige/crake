@@ -11,9 +11,13 @@ import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
+import duckdb
 import numpy as np
+import pandas as pd
+import polars as pl
 import pyarrow as pa
 import pytest
 import torch
@@ -37,6 +41,7 @@ from crake.api import (
     TreatmentEffectResult,
 )
 from crake.engine import LocalEngine
+from crake.tables import FeatureEncoder, classes_and_codes
 
 PATIENCE = 20.0
 FEATURES = {"a": ColumnType.NUMERICAL, "c": ColumnType.CATEGORICAL}
@@ -1626,6 +1631,85 @@ def test_an_expired_context_frees_its_memory_without_further_calls():
     run(test())
 
 
+# Tables of other libraries
+
+
+def from_duckdb(table: pa.Table) -> Any:
+    connection = duckdb.connect()
+    connection.register("source", table)
+    return connection.sql("select * from source")
+
+
+LIBRARIES = {
+    "pandas": lambda table: table.to_pandas(),
+    # As after a split: its index is then no longer a range.
+    "shuffled pandas": lambda table: table.to_pandas().iloc[[2, 0, 1]].iloc[[1, 2, 0]],
+    "polars": pl.from_arrow,
+    "batch": lambda table: table.combine_chunks().to_batches()[0],
+    "duckdb": from_duckdb,
+}
+
+
+@pytest.mark.parametrize("library", LIBRARIES)
+def test_tables_of_any_library_get_the_same_answers(library):
+    of: Any = LIBRARIES[library]
+
+    async def test():
+        rows = pa.table({"a": [1.0, 2.0, 3.0], "c": ["x", "yy", "z"], "y": [1, 2, 3]})
+        queries = pa.table({"a": [1.0, 5.0, 2.0], "c": ["x", "xyz", "yy"]})
+        async with LocalEngine([FakeModel()]) as engine:
+            expected = answers(await engine.predict(spec(rows=rows), queries))
+            given = spec(rows=of(rows))
+            assert answers(await engine.predict(given, of(queries))) == expected
+            async with await engine.fit(given) as context:
+                assert answers(await context.predict(of(queries))) == expected
+
+    run(test())
+
+
+@pytest.mark.parametrize("library", LIBRARIES)
+def test_models_read_the_same_from_a_table_of_any_library(library):
+    of: Any = LIBRARIES[library]
+    rows = pa.table(
+        {"a": [1.0, None, 3.0], "c": ["x", "yy", None], "y": ["n", "m", "n"]}
+    )
+    expected, given = spec(rows=rows), spec(rows=of(rows))
+    assert isinstance(given.rows, pa.Table)
+    np.testing.assert_array_equal(
+        FeatureEncoder.fit(given).encode(given.rows),
+        FeatureEncoder.fit(expected).encode(expected.rows),
+    )
+    classes, codes = classes_and_codes("y", given.rows.column("y"))
+    assert classes == ("m", "n")
+    assert codes.tolist() == [1, 0, 1]
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        None,
+        [[1.0, "x"]],
+        np.ones((2, 2)),
+        pd.Series([1.0]),
+        pl.LazyFrame({"a": [1.0]}),
+        pd.DataFrame({"a": [1.0, "x"]}),
+    ],
+    ids=["none", "list", "array", "column", "lazy", "mixed"],
+)
+def test_what_is_not_a_table_is_refused(rows: Any):
+    async def test():
+        with pytest.raises(InvalidRequestError, match="can't be read as a table"):
+            spec(rows=rows)
+        async with (
+            LocalEngine([FakeModel()]) as engine,
+            await engine.fit(spec()) as context,
+        ):
+            with pytest.raises(InvalidRequestError, match="can't be read as a table"):
+                await context.predict(rows)
+
+    run(test())
+
+
 # The engine's own end
 
 
@@ -1702,6 +1786,25 @@ def test_closing_the_engine_interrupts_an_eviction():
         assert answers(await first) == [7.0]
         for error in await asyncio.gather(fit, *rest, return_exceptions=True):
             assert isinstance(error, EngineClosedError)
+
+    run(test())
+
+
+def test_leaving_the_engines_block_closes_it():
+    async def test():
+        async with (
+            LocalEngine([FakeModel()]) as engine,
+            await engine.fit(spec()) as context,
+        ):
+            assert answers(await context.predict(query(1.0))) == [7.0]
+        assert not engine.is_running()
+
+        failed = LocalEngine([FakeModel()])
+        with pytest.raises(ZeroDivisionError):
+            async with failed:
+                raise ZeroDivisionError
+        assert not failed.is_running()
+        assert not failed._worker.is_alive()
 
     run(test())
 
