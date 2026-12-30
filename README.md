@@ -60,8 +60,6 @@ print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 
 `X` and `y` can be polars, pandas, DuckDB or pyarrow tables too.
 
-The server has no authentication, and listens on localhost only. Before others may use it, put a [gateway](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md#gateway) in front.
-
 ### Without a server
 
 ```python
