@@ -26,6 +26,7 @@ import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
 from torch import Tensor
 
 from crake.api import (
@@ -389,6 +390,10 @@ def _check(spec: ContextSpec) -> None:
         raise InvalidRequestError(f"{MODEL_ID} is a single estimator")
     if spec.rows.num_rows < 2:
         raise InvalidRequestError(f"{MODEL_ID} needs at least two context rows")
+
+
+def download(_: str) -> list[str]:
+    return [hf_hub_download(_REPO, _FILE, revision=_REVISION)]
 
 
 def load(model_id: str) -> SurvivalPFNBackend:

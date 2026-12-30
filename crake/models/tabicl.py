@@ -184,11 +184,15 @@ def _recipe(
     )
 
 
+_TASKS = (Task.CLASSIFICATION, Task.REGRESSION)
+
+
+def download(_: str) -> list[str]:
+    return [tabicl_network.download(task) for task in _TASKS]
+
+
 def load(model_id: str) -> TabICLBackend:
     assert model_id == MODEL_ID
-    networks = {
-        task: tabicl_network.load(task)
-        for task in (Task.CLASSIFICATION, Task.REGRESSION)
-    }
+    networks = {task: tabicl_network.load(task) for task in _TASKS}
     loops = {task: tabicl.load(network) for task, network in networks.items()}
     return TabICLBackend(networks, loops)

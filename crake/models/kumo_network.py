@@ -242,10 +242,14 @@ def _nothing() -> None:
     pass
 
 
+def download(size: str, task: Task) -> str:
+    kind = "classifier" if task is Task.CLASSIFICATION else "regressor"
+    return hf_hub_download(REPO, f"{size}/{kind}.pt", revision=REVISION)
+
+
 def load(size: str, task: Task) -> KumoNetwork:
     classified = task is Task.CLASSIFICATION
-    file = f"{size}/{'classifier' if classified else 'regressor'}.pt"
-    path = hf_hub_download(REPO, file, revision=REVISION)
+    path = download(size, task)
     # Mapped, a weight that the loops copy into another layout is never in memory twice.
     # They keep the small ones as they are, whose copies let go of the file.
     weights = torch.load(path, map_location="cpu", weights_only=True, mmap=True)

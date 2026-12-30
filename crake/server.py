@@ -39,7 +39,6 @@ import pyarrow as pa
 import pyarrow.compute
 import python_multipart
 import uvicorn
-from huggingface_hub.errors import HfHubHTTPError, LocalEntryNotFoundError
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import parse_options_header
 from starlette.applications import Starlette
@@ -74,6 +73,7 @@ from crake.api import (
     level_name,
 )
 from crake.backend import Backend
+from crake.download import explained
 from crake.engine import DEFAULT_MAX_BYTES, DEFAULT_MAX_QUERY_ROWS, LocalEngine
 
 # pyarrow generates its compute functions at import, so type checkers can't see them.
@@ -1965,17 +1965,8 @@ def _check_port(host: str, port: int) -> None:
 
 def _load(name: str, task: Task | None) -> Backend[Any]:
     print(f"Loading {name}; the first time downloads its weights", file=sys.stderr)
-    try:
+    with explained(name):
         return models.load(name, task)
-    except LocalEntryNotFoundError:
-        raise CrakeError(
-            f"the weights of {name} are not on this machine, and Hugging Face can't be "
-            "reached for them. Check the connection, and that HF_HUB_OFFLINE is not set"
-        ) from None
-    except HfHubHTTPError as e:
-        raise CrakeError(
-            f"Hugging Face did not give the weights of {name}: {e}"
-        ) from None
 
 
 async def _serve(args: argparse.Namespace, backends: Sequence[Backend[Any]]) -> None:

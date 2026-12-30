@@ -114,9 +114,12 @@ class TabDPTNetwork(Module):
         )
 
 
+def download() -> str:
+    return hf_hub_download(REPO, WEIGHTS, revision=REVISION)
+
+
 def load() -> TabDPTNetwork:
-    path = hf_hub_download(REPO, WEIGHTS, revision=REVISION)
-    with safe_open(path, framework="pt") as f:
+    with safe_open(download(), framework="pt") as f:
         config = json.loads(f.metadata()["cfg"])["model"]
         weights = {name: f.get_tensor(name) for name in f.keys()}  # noqa: SIM118 (not a dict)
     with without_values():

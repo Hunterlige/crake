@@ -313,10 +313,21 @@ def _codes(classes: int, generator: torch.Generator) -> Tensor:
     return books[score.argmax()].clone()
 
 
-def load(model_id: str, task: Task | None = None) -> KumoBackend:
+def _tasks(model_id: str, task: Task | None) -> frozenset[Task]:
     if task is not None and task not in _INFO.tasks:
         raise CrakeError(f"{model_id} does not do {task}")
-    tasks = _INFO.tasks if task is None else frozenset({task})
+    return _INFO.tasks if task is None else frozenset({task})
+
+
+def download(model_id: str, task: Task | None = None) -> list[str]:
+    size = model_id.removeprefix(_PREFIX)
+    return [
+        kumo_network.download(size, each) for each in sorted(_tasks(model_id, task))
+    ]
+
+
+def load(model_id: str, task: Task | None = None) -> KumoBackend:
+    tasks = _tasks(model_id, task)
     size = model_id.removeprefix(_PREFIX)
     networks: dict[Task, _Network] = {}
     for each in sorted(tasks):

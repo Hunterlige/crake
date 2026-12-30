@@ -31,7 +31,7 @@ pip install crake
 
 ## Quickstart
 
-Start a server, and leave it running. The first start downloads the model's weights from Hugging Face.
+Start a server, and leave it running. The first start downloads the model's weights from Hugging Face; `crake download kumo-tabular-small` fetches them ahead of time.
 
 ```bash
 crake serve kumo-tabular-small

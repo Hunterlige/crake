@@ -41,7 +41,7 @@ from crake.api import (
 )
 from crake.backend import Foresees
 from crake.models import tabpfn as backend_module
-from crake.models.tabpfn import FittedTabPFN, TabPFNBackend, load
+from crake.models.tabpfn import FittedTabPFN, TabPFNBackend, download, load
 
 torch.set_num_threads(2)
 
@@ -599,11 +599,12 @@ def test_limits_and_bad_requests(backend: TabPFNBackend):
         backend.predict(fitted, arrow(queries().drop(columns="x")))
 
 
-def test_load_without_weights_explains_and_opens_no_browser(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("fetch", [load, download])
+def test_without_weights_an_error_explains_and_no_browser_opens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fetch: Callable[[str], object]
 ):
     def forbidden(*_: object, **__: object) -> None:
-        pytest.fail("load() must not open a browser or use the network")
+        pytest.fail("it must not open a browser or use the network")
 
     monkeypatch.setattr(settings.tabpfn, "model_cache_dir", tmp_path)
     monkeypatch.setenv("TABPFN_NO_BROWSER", "0")
@@ -614,9 +615,16 @@ def test_load_without_weights_explains_and_opens_no_browser(
     monkeypatch.setattr(browser_auth, "_get_license_name", lambda _: "license")
     monkeypatch.setattr("urllib.request.urlopen", forbidden)
     with pytest.raises(CrakeError, match="TABPFN_TOKEN") as caught:
-        load(MODEL)
+        fetch(MODEL)
     assert str(tmp_path) in str(caught.value)
     assert "accept Prior Labs' license" in str(caught.value)
+
+
+def test_weights_that_are_here_are_not_downloaded_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings.tabpfn, "model_cache_dir", tmp_path)
+    file = tmp_path / ModelSource.get_v3_5().default_filename
+    file.touch()
+    assert download(MODEL) == [str(file)]
 
 
 @pytest.mark.weights

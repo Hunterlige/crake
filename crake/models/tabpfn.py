@@ -9,6 +9,7 @@ between contexts, splits a fit into short steps, and reads all quantiles in one 
 import os
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -26,11 +27,13 @@ from tabpfn.architectures.tabpfn_v3_5 import (
     get_cache_size,
 )
 from tabpfn.base import initialize_tabpfn_model
+from tabpfn.constants import ModelVersion
 from tabpfn.errors import TabPFNUserError
 from tabpfn.inference import InferenceEngineExplicitKVCache
 from tabpfn.model_loading import (
     ModelSource,
     _load_checkpoint_cached,
+    download_model,
     prepend_cache_path,
 )
 from tabpfn.preprocessing.ensemble import (
@@ -68,9 +71,23 @@ MIN_QUERIES = 768
 UNSEEN = -1.0
 
 
+def download(model_id: str) -> list[str]:
+    """Into the package's cache directory, if the operator has accepted Prior Labs' terms.
+    Never opens a browser."""
+    os.environ["TABPFN_NO_BROWSER"] = "1"
+    name = ModelSource.get_v3_5().default_filename
+    path = prepend_cache_path(name)
+    result = download_model(
+        Path(path), version=ModelVersion.V3_5, which="regressor", model_name=name
+    )
+    if result != "ok":
+        raise _no_weights(model_id, path, result[0]) from result[0]
+    return [path]
+
+
 def load(model_id: str) -> "TabPFNBackend":
-    """Load the weights from the package's cache directory, or download them there if the
-    operator has accepted Prior Labs' terms. Never opens a browser."""
+    """Load the weights from the package's cache directory, or download them there as
+    `download` does."""
     os.environ["TABPFN_NO_BROWSER"] = "1"
     path = prepend_cache_path(ModelSource.get_v3_5().default_filename)
     try:
@@ -80,17 +97,21 @@ def load(model_id: str) -> "TabPFNBackend":
             path, "regressor"
         )
     except Exception as e:
-        raise CrakeError(
-            f"cannot load {model_id}: {e}\n\n"
-            f"Its weights are not in {path}, or cannot be read. To install them, accept"
-            " Prior Labs' license at https://ux.priorlabs.ai, then start the server once"
-            " with TABPFN_TOKEN set to your API key, or put the file there yourself."
-            " TABPFN_MODEL_CACHE_DIR selects another directory."
-        ) from e
+        raise _no_weights(model_id, path, e) from e
     # It would keep a second copy of the weights.
     _load_checkpoint_cached.cache_clear()
     return TabPFNBackend(
         model_id, ModelSpecs(networks[0], configs[0], inference_config, borders)
+    )
+
+
+def _no_weights(model_id: str, path: str, why: Exception) -> CrakeError:
+    return CrakeError(
+        f"cannot load {model_id}: {why}\n\n"
+        f"Its weights are not in {path}, or cannot be read. To install them, accept"
+        " Prior Labs' license at https://ux.priorlabs.ai, then run `crake download"
+        f" {model_id}` with TABPFN_TOKEN set to your API key, or put the file there"
+        " yourself. TABPFN_MODEL_CACHE_DIR selects another directory."
     )
 
 

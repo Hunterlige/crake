@@ -389,6 +389,10 @@ class TabDPTBackend:
         return low + (high - low) * inside, mean
 
 
+def download(_: str) -> list[str]:
+    return [tabdpt_network.download()]
+
+
 def load(model_id: str) -> TabDPTBackend:
     if model_id != MODEL_ID:
         raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")

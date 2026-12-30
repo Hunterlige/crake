@@ -103,16 +103,20 @@ This fits a table, asks about 200 rows at once and one by one, and prints the la
 
 To serve the model over HTTP it has to be part of the package:
 
-1. Move the backend to `crake/models/toy.py` and add the function the package calls:
+1. Move the backend to `crake/models/toy.py` and add the functions the package calls:
 
    ```python
    def load(model_id: str) -> ToyBackend:
        if model_id != MODEL_ID:
            raise ModelNotFoundError(f"unknown model {model_id!r}; use {MODEL_ID!r}")
        return ToyBackend()
+
+
+   def download(model_id: str) -> list[str]:
+       return []
    ```
 
-   This is where a real model loads its weights. Pin their revision, so that answers do not change on their own.
+   This is where a real model loads its weights. `download` fetches them without loading, for `crake download`, and returns their files. Pin their revision, so that answers do not change on their own.
 2. Add `"toy": "toy"` to `MODULES` in `crake/models/__init__.py`: the model's id, and the name of the module.
 3. If it needs packages, add an extra with its name to `pyproject.toml`. Pin them tightly if you use their private functions. The toy needs none.
 4. Add a row to the table of models in the README, with the license of the weights.

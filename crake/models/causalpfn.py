@@ -27,6 +27,7 @@ import numpy.typing as npt
 import pyarrow as pa
 import torch
 import torch.nn.functional as F
+from huggingface_hub import hf_hub_download
 from torch import Tensor
 
 from crake.api import (
@@ -244,6 +245,10 @@ class CausalPFNBackend:
         encoder = self._net.encoder
         weight = encoder.weight[:, : x.shape[1]]
         return self._net.xnorm(F.linear(x, weight, encoder.bias))
+
+
+def download(_: str) -> list[str]:
+    return [hf_hub_download(REPO, FILE, revision=REVISION)]
 
 
 def load(model_id: str) -> CausalPFNBackend:
