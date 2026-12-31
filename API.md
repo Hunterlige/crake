@@ -48,6 +48,8 @@ async def main():
 asyncio.run(main())
 ```
 
+`models.load("kumo-tabular-small", device="cuda")` puts the model on an [NVIDIA GPU](docs/deployment.md#gpu), with its contexts. Then give the engine a `max_bytes` that suits the GPU; its default is 4 GiB.
+
 | Task | `ContextSpec` also needs | Result |
 | --- | --- | --- |
 | `CLASSIFICATION` | | `probabilities`, `labels()` |
@@ -66,7 +68,7 @@ Survival answers that depend on a time after the context's longest one are NaN: 
 | A row's answer does not depend on what it was batched with, beyond rounding | Otherwise merging callers changes their results. This rules out sdm's `fp8` backend, which scales per query batch; `fp8_query_scale` is the candidate. |
 | Column types are required | A type guessed from one query row can differ from the context's. |
 | Fits take turns between namespaces, and run in the order they came within one | One tenant's queue does not hold up the others'. A fit that has started still runs to its end. |
-| A request for more than 1,024 rows is cut into batches, and other contexts are served between them. More than 16,384 rows are refused | A long predict would block everyone. A regression answers each row with 8 KB, so a small request could take gigabytes. |
+| A request for more than 1,024 rows, or 4,096 on a GPU, is cut into batches, and other contexts are served between them. More than 16,384 rows are refused | A long predict would block everyone. A regression answers each row with 8 KB, so a small request could take gigabytes. |
 | `namespace` isolates tenants, for one-shot reuse as well as handles | A fast answer would reveal that another tenant sent the same rows. |
 | No "add rows to a context" | Every row attends to every other, so it would be a full refit. |
 | Async only | Batching needs many calls waiting at once. |

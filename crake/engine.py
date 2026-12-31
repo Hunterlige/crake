@@ -13,13 +13,14 @@ import secrets
 import sys
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from math import inf
 from queue import SimpleQueue
 from time import monotonic
-from typing import Any, Self
+from typing import TYPE_CHECKING, Any, NamedTuple, Self
 
 import numpy as np
 import pyarrow as pa
@@ -45,7 +46,10 @@ from crake.api import (
     TreatmentEffectResult,
     as_table,
 )
-from crake.backend import Backend, Foresees, SharesFewRows
+from crake.backend import Backend, Foresees, OnDevice, PredictsTogether, SharesFewRows
+
+if TYPE_CHECKING:
+    from crake.gpu.streams import Streams
 
 DEFAULT_MAX_BYTES = 4 << 30
 
@@ -55,6 +59,13 @@ DEFAULT_MAX_QUERY_ROWS = 16_384
 _HASH_INLINE_BYTES = 1 << 20
 # A column costs a few microseconds however short it is, as much as hashing this.
 _HASH_COLUMN_BYTES = 4 << 10
+
+# How many rows merged requests may add up to. By about 1,000 rows the fixed cost of a call
+# is spread thin on a CPU, and a larger batch mostly makes its first requests wait for its
+# last. On an H100, 128 callers with 100 rows each got a fifth to two fifths more answers from
+# Kumo with 4,096 than with 1,024, and no more with 8,192 or 16,384.
+_BATCH_ROWS = 1024
+_GPU_BATCH_ROWS = 4096
 
 # How long after a predict a fit still leaves its threads free.
 _PREDICTS_LINGER = 0.05
@@ -148,6 +159,17 @@ class _Request:
     """The seconds these took."""
 
 
+class _Call(NamedTuple):
+    """One that several contexts shared: what each asked and got."""
+
+    group: list[_Request]
+    rest: list[_Request]
+    rows: pa.Table
+    result: Result
+    started: float
+    stopped: float
+
+
 @dataclass(eq=False)
 class _Entry:
     """One fit: queued, running or stored."""
@@ -156,7 +178,7 @@ class _Entry:
     summary: ContextSummary
     namespace: str | None
     spec: ContextSpec | None
-    """Until it is fitted."""
+    """Until it is fitted, and again if the model had no memory for that."""
     owner: _Reply[None] | None = None
     """Set for contexts from `fit`, which are never evicted."""
     id: str = ""
@@ -252,7 +274,7 @@ class LocalEngine:
         backends: Sequence[Backend[Any]],
         *,
         max_bytes: int = DEFAULT_MAX_BYTES,
-        max_batch_rows: int = 1024,
+        max_batch_rows: int | None = None,
         max_query_rows: int = DEFAULT_MAX_QUERY_ROWS,
     ) -> None:
         """Models get as many threads as torch has in the thread that calls this. A fit
@@ -261,10 +283,9 @@ class LocalEngine:
 
         max_bytes: the memory all stored fits may hold. Weights, and what a fit or
             predict needs while it runs, come on top.
-        max_batch_rows: how many rows merged requests may add up to. By about 1,000 rows
-            the fixed cost of a call is spread thin, and a larger batch mostly makes
-            its first requests wait for its last. A larger request is cut into batches
-            of this size, and others get their turn between them.
+        max_batch_rows: how many rows merged requests may add up to; by default 1,024, or
+            4,096 for a model on a GPU. A larger request is cut into batches of this
+            size, and others get their turn between them.
         max_query_rows: how many rows one request may ask about. A regression answers
             each with 8 KB.
         """
@@ -279,6 +300,7 @@ class LocalEngine:
             self._backends |= dict.fromkeys(free, backend)
             infos.append(replace(backend.info, aliases=tuple(free)))
         self._infos = tuple(infos)
+        self._streams = _streams(backends)
         self._max_bytes = max_bytes
         self._max_batch_rows = max_batch_rows
         self._max_query_rows = max_query_rows
@@ -310,6 +332,12 @@ class LocalEngine:
         self._predicts_until = -inf
         """When the fit may use those threads again."""
         # Used by the worker only:
+        self._expected = 0
+        """How many requests the last call answered or left waiting, if the next one could
+        answer as many, whatever their contexts."""
+        self._gather_until = 0.0
+        self._ungathered = self._misses = 0
+        """As in `_Entry`."""
         self._threads_beside_fit = 0
         """What the last predict would have had beside a fit."""
         self._stored: OrderedDict[_Entry, None] = OrderedDict()
@@ -531,7 +559,10 @@ class LocalEngine:
                 self._sweep()
                 self._end_fit()
                 self._start_fit()
-                self._gather()
+                if self._expected:
+                    self._gather_all()
+                else:
+                    self._gather()
                 self._serve_next()
         finally:
             # Also if the engine itself has a bug: callers get an error, not a hang.
@@ -607,7 +638,8 @@ class LocalEngine:
                 entry.closed
                 or not entry.waiting
                 or entry.waiting[0].piece is not None
-                or sum(r.rows.num_rows for r in entry.waiting) >= self._max_batch_rows
+                or sum(r.rows.num_rows for r in entry.waiting)
+                >= self._batch_rows(entry)
             ):
                 return
             while (left := entry.gather_until - monotonic()) > 0:
@@ -622,22 +654,102 @@ class LocalEngine:
                     entry.misses += 1
                     return
 
+    def _gather_all(self) -> None:
+        """As `_gather`, where one call can answer the callers of all contexts."""
+        with self._wake:
+            while (waiting := self._count_waiting()) < self._expected:
+                if self._ungathered:
+                    self._ungathered -= 1
+                    return
+                left = self._gather_until - monotonic()
+                if self._stopping or self._fit_is_due() or not waiting or left <= 0:
+                    return
+                if not self._wake.wait(left):
+                    self._ungathered = min(_MAX_UNGATHERED, 1 << self._misses)
+                    self._misses += 1
+                    return
+            self._ungathered = self._misses = 0
+
+    def _count_waiting(self) -> int:
+        return sum(len(entry.waiting) for entry in self._ready)
+
     def _serve_next(self) -> None:
         with self._wake:
             if self._stopping or not self._ready:
                 return
             entry, _ = self._ready.popitem(last=False)
-        self._serve(entry)
-
-    def _serve(self, entry: _Entry) -> None:
-        """Make at most one call to the model, so that others get their turn after it."""
-        with self._wake:
-            entry.serving = entry.take(self._max_batch_rows)
+            entry.serving = entry.take(self._batch_rows(entry))
             if not entry.serving:
-                self._ready.pop(entry, None)
                 return  # All cancelled, and the entry may be released by now.
+            kind = _kind(entry)
+            others = [] if kind is None else self._take_others(entry, kind)
+        entries = [entry, *others]
+        most = max(sum(r.rows.num_rows for r in e.serving) for e in entries)
         started = monotonic()
-        answers, unanswered = self._answer(entry, entry.serving)
+        calls = self._call_together(entries) if others else [None]
+        answers = [
+            answer
+            for each, call in zip(entries, calls, strict=True)
+            for answer in self._serve(each, call)
+        ]
+        if others:
+            stopped = monotonic()
+            with self._wake:
+                contexts = len({*entries, *self._ready})
+                fit = contexts * most <= self._batch_rows(entry)
+                self._expected = len(answers) + self._count_waiting() if fit else 0
+            patience = min(_GATHER_SHARE * (stopped - started), _GATHER_SECONDS)
+            self._gather_until = stopped + patience
+        else:
+            self._expected = 0
+        _send(answers)
+        del answers  # An error's traceback leads here, and would never be freed.
+
+    def _take_others(self, first: _Entry, kind: Hashable) -> list[_Entry]:
+        """More contexts whose requests can go into the same call, if that is faster."""
+        backend = first.backend
+        assert isinstance(backend, PredictsTogether)
+        limit = self._batch_rows(first)
+        rows = sum(request.rows.num_rows for request in first.serving)
+        others: list[_Entry] = []
+        for entry in [*self._ready]:
+            # In one call, all contexts take as long as the one with the most rows.
+            room = limit // (len(others) + 2)
+            if rows > room:
+                break
+            if not entry.waiting:  # All cancelled, and it may be released by now.
+                continue
+            if entry.backend is backend and _kind(entry) == kind:
+                serving = entry.take(room)
+                asked = sum(request.rows.num_rows for request in serving)
+                if asked > room:  # A single request that is too large to join.
+                    entry.waiting.extendleft(reversed(serving))
+                    continue
+                del self._ready[entry]
+                entry.serving = serving
+                others.append(entry)
+                rows = max(rows, asked)
+        if others and not backend.shares(
+            [
+                (each.fitted, sum(request.rows.num_rows for request in each.serving))
+                for each in (first, *others)
+            ]
+        ):
+            for entry in reversed(others):
+                entry.waiting.extendleft(reversed(entry.serving))
+                entry.serving = []
+                self._ready[entry] = None
+                self._ready.move_to_end(entry, last=False)
+            return []
+        return others
+
+    def _serve(
+        self, entry: _Entry, call: _Call | None
+    ) -> list[tuple[_Reply[Any], object]]:
+        """Answers from `call`, or else makes at most one to the model, so that others get
+        their turn after it."""
+        started = monotonic() if call is None else call.started
+        answers, unanswered = self._answer(entry, entry.serving, call)
         stopped = monotonic()
         # The next predict may run beside a fit, and the fit leaves it so many.
         self._predict_threads = self._threads_beside_fit
@@ -657,7 +769,7 @@ class LocalEngine:
             callers += entry.waiting
             # If they ask for as many rows again and these are too many for one batch,
             # waiting would leave the model idle and still not bring them together.
-            fit = sum(request.size for request in callers) <= self._max_batch_rows
+            fit = sum(request.size for request in callers) <= self._batch_rows(entry)
             entry.callers = len(callers) if fit else 0
             patience = min(_GATHER_SHARE * (stopped - started), _GATHER_SECONDS)
             entry.gather_until = stopped + patience
@@ -665,29 +777,62 @@ class LocalEngine:
                 self._ready[entry] = None
             else:
                 self._ready.pop(entry, None)
-        # Only now, or a caller that asks again at once would be counted twice above, and
-        # the next batch would wait for it.
-        _send(answers)
-        del answers  # An error's traceback leads here, and would never be freed.
         self._stored.move_to_end(entry)
         self._release_if_done(entry)
+        # They are sent only after this, or a caller that asks again at once would be counted
+        # twice above, and the next batch would wait for it.
+        try:
+            return answers
+        finally:
+            del answers  # An error's traceback leads here, and would never be freed.
+
+    def _call_together(self, entries: list[_Entry]) -> list[_Call | None]:
+        """One call for all, or None for each if it fails, which one of them may cause."""
+        backend = entries[0].backend
+        assert isinstance(backend, PredictsTogether)
+        try:
+            merged = [self._merge(entry, entry.serving) for entry in entries]
+            queries = [
+                (entry.fitted, rows)
+                for entry, (*_, rows) in zip(entries, merged, strict=True)
+            ]
+            started = monotonic()
+            with self._predicting(
+                entries[0], sum(rows.num_rows for _, rows in queries)
+            ):
+                results = backend.predict_together(queries)
+            stopped = monotonic()
+            return [
+                _Call(*each, result, started, stopped)
+                for each, result in zip(merged, results, strict=True)
+            ]
+        except BaseException:  # noqa: BLE001 (it is raised again for the one at fault)
+            return [None] * len(entries)
+
+    def _merge(
+        self, entry: _Entry, batch: list[_Request]
+    ) -> tuple[list[_Request], list[_Request], pa.Table]:
+        """The requests that can go into one call, the others, and the rows of the call."""
+        group, rest = _first_schema(batch, entry.summary.features)
+        rows = group[0].rows.slice(0, self._batch_rows(entry))
+        if len(group) > 1:
+            rows = pa.concat_tables([r.rows for r in group]).combine_chunks()
+        return group, rest, rows
 
     def _answer(
-        self, entry: _Entry, batch: list[_Request]
+        self, entry: _Entry, batch: list[_Request], call: _Call | None
     ) -> tuple[list[tuple[_Reply[Any], object]], list[_Request]]:
         """The answers one call can give, and what is left, in pieces that can merge."""
         group, rest = batch, []
         started = monotonic()
         try:
-            group, rest = _first_schema(batch, entry.summary.features)
-            rows = group[0].rows.slice(0, self._max_batch_rows)
-            if len(group) > 1:
-                rows = pa.concat_tables([r.rows for r in group]).combine_chunks()
-            self._share_threads(
-                entry.backend, rows.num_rows, entry.summary.num_estimators
-            )
-            result = entry.backend.predict(entry.fitted, rows)
-            stopped = monotonic()
+            if call is None:
+                group, rest, rows = self._merge(entry, batch)
+                with self._predicting(entry, rows.num_rows):
+                    result = entry.backend.predict(entry.fitted, rows)
+                stopped = monotonic()
+            else:
+                group, rest, rows, result, started, stopped = call
             answers: list[Result] = []
             start = 0
             for request in group:
@@ -716,6 +861,18 @@ class LocalEngine:
         _set_apart(group[:half])
         _set_apart(group[half:])
         return [], [*group, *rest]
+
+    def _batch_rows(self, entry: _Entry) -> int:
+        if self._max_batch_rows is not None:
+            return self._max_batch_rows
+        return _GPU_BATCH_ROWS if entry.summary.model in self._streams else _BATCH_ROWS
+
+    def _predicting(self, entry: _Entry, rows: int) -> AbstractContextManager[object]:
+        if streams := self._streams.get(entry.summary.model):
+            # Threads stay as they are: 1 or 16 made no difference to Kumo.
+            return streams.predicting()
+        self._share_threads(entry.backend, rows, entry.summary.num_estimators)
+        return nullcontext()
 
     def _share_threads(self, backend: Backend[Any], rows: int, estimators: int) -> None:
         # On an M4 Max, the compiled loops then took at most a fifth longer than with their
@@ -765,12 +922,16 @@ class LocalEngine:
             if not queue:
                 del self._fits[namespace]
             self._last_fitted = namespace
+        self._sweep()
+        self._to_fit_now(entry)
+
+    def _to_fit_now(self, entry: _Entry) -> None:
         spec, entry.spec = entry.spec, None
         assert spec is not None
-        self._sweep()
         room = self._max_bytes - self._held_bytes()
         if room <= 0:
             self._fail(entry, _full())  # Its size is not known, but nothing would fit.
+            self._fitting = None
             return
         self._fitting = entry
         self._to_fit.put((entry, spec, room))
@@ -783,6 +944,9 @@ class LocalEngine:
             return
         fitted, nbytes = outcome
         if isinstance(fitted, BaseException):
+            if entry.spec is not None and entry.wanted and self._drop_reusable():
+                self._to_fit_now(entry)
+                return
             self._fail(entry, fitted)
         elif refusal := self._make_room(nbytes):
             self._fail(entry, refusal)
@@ -809,15 +973,29 @@ class LocalEngine:
         for entry in [entry for entry in self._stored if not entry.held]:
             if self._bytes + nbytes <= self._max_bytes:
                 break
-            with self._wake:
-                self._unlink(entry)
-            # Nothing new can arrive now, so this ends.
-            while entry.waiting:
-                if self._stopping:
-                    return _closing()
-                self._serve_next()  # Not only this one, which may have many rows.
-            self._release_if_done(entry)
+            self._evict(entry)
+            if self._stopping:
+                return _closing()
         return None
+
+    def _drop_reusable(self) -> bool:
+        """Evict all that no caller holds, or return that there is none.
+
+        A fit needs many times the memory of its context while it runs, which on a GPU
+        those kept for reuse can take long before they reach `max_bytes`."""
+        reusable = [entry for entry in self._stored if not entry.held]
+        for entry in reusable:
+            self._evict(entry)
+        return bool(reusable) and not self._stopping
+
+    def _evict(self, entry: _Entry) -> None:
+        with self._wake:
+            self._unlink(entry)
+        # Nothing new can arrive now, so this ends.
+        while entry.waiting and not self._stopping:
+            self._serve_next()  # Not only this one, which may have many rows.
+        if not self._stopping:
+            self._release_if_done(entry)
 
     def _store(self, entry: _Entry, fitted: Any, nbytes: int) -> None:
         self._stored[entry] = None
@@ -852,13 +1030,16 @@ class LocalEngine:
             del job  # It would keep the last context until the next fit.
 
     def _fit(self, entry: _Entry, spec: ContextSpec, room: int) -> None:
+        streams = self._streams.get(entry.summary.model)
+
         def checkpoint() -> None:
             with self._wake:
                 if self._stopping or not entry.wanted:
                     # Under the lock, so that no equal request joins a dead fit.
                     self._unlink(entry)
                     raise _Abandoned
-            self._take_free_threads()
+            if streams is None:
+                self._take_free_threads()
 
         self._take_free_threads()
         entry.fit_started = monotonic()
@@ -866,10 +1047,14 @@ class LocalEngine:
             if refusal := self._foreseen(entry.backend, spec, room):
                 outcome = refusal, 0
             else:
-                fitted = entry.backend.fit(spec, checkpoint)
+                with nullcontext() if streams is None else streams.fitting():
+                    fitted = entry.backend.fit(spec, checkpoint)
                 outcome = fitted, fitted.nbytes
         except _Abandoned:
             outcome = _closing(), 0
+        except OverloadedError as e:
+            entry.spec = spec  # It may fit once others are dropped.
+            outcome = e, 0
         except BaseException as e:  # noqa: BLE001 (it goes to the caller)
             outcome = e, 0
         entry.fit_stopped = monotonic()
@@ -895,6 +1080,28 @@ class LocalEngine:
     def _take_free_threads(self) -> None:
         busy = self._predict_threads if monotonic() < self._predicts_until else 0
         self._use_threads(max(1, self._threads - busy))
+
+
+def _kind(entry: _Entry) -> Hashable:
+    """Equal for contexts that one call can answer, and None for one that is always alone."""
+    backend = entry.backend
+    if isinstance(backend, PredictsTogether):
+        return backend.together(entry.fitted)
+    return None
+
+
+def _streams(backends: Iterable[Backend[Any]]) -> "dict[str, Streams]":
+    """Of each model on a GPU. Those on the same one share them."""
+    by_model = {}
+    by_device = {}
+    for backend in backends:
+        if isinstance(backend, OnDevice) and backend.device.type == "cuda":
+            from crake.gpu.streams import Streams
+
+            if backend.device not in by_device:
+                by_device[backend.device] = Streams(backend.device)
+            by_model[backend.info.id] = by_device[backend.device]
+    return by_model
 
 
 def _restore_default_threads(torch: Any, numbers: SimpleQueue[int | None]) -> None:

@@ -216,6 +216,30 @@ async def hold_worker(model, context):
     return gate, task
 
 
+@dataclass
+class Together(FakeModel):
+    """Answers several contexts in one call, but not those of seed 9."""
+
+    calls: list[int] = field(default_factory=list)
+    """How many contexts each had."""
+    least: int = 2
+    """The fewest contexts for which a shared call is faster."""
+
+    def shares(self, queries):
+        return len(queries) >= self.least
+
+    def together(self, fitted):
+        return None if fitted.offset == 9 else "all"
+
+    def predict(self, fitted, rows):
+        self.calls.append(1)
+        return super().predict(fitted, rows)
+
+    def predict_together(self, queries):
+        self.calls.append(len(queries))
+        return [super(Together, self).predict(*query) for query in queries]
+
+
 # Merging
 
 
@@ -261,6 +285,143 @@ def test_extra_columns_order_and_number_types_do_not_prevent_merging():
         results = await asyncio.gather(*tasks)
         assert [answers(r) for r in results] == [[7.0], [8.0], [4.0], [10.0], [12.0]]
         assert len(model.batches) == 1
+        await engine.close()
+
+    run(test())
+
+
+async def hold_together(model, engine, count):
+    """So many contexts, and a predict of one more that holds the worker up."""
+    contexts = [await engine.fit(spec((float(i),))) for i in range(count)]
+    alone = await engine.fit(spec((0.0,), seed=9))
+    gate, held = await hold_worker(model, alone)
+    model.calls.clear()
+    return contexts, gate, held
+
+
+def test_a_model_that_can_answers_several_contexts_in_one_call():
+    async def test():
+        model = Together()
+        engine = LocalEngine([model])
+        contexts, gate, _ = await hold_together(model, engine, 3)
+        tasks = await start(
+            *(c.predict(query(*[i] * (1 + i))) for i, c in enumerate(contexts * 2))
+        )
+        gate.open()
+        for i, result in enumerate(await asyncio.gather(*tasks)):
+            assert answers(result) == [2 * i + 2 + i % 3] * (1 + i)
+            assert result.timing.predict > 0
+        assert model.calls == [3]
+        await engine.close()
+
+    run(test())
+
+
+@pytest.mark.parametrize("bad", [666.0, "text"])
+def test_a_bad_request_fails_alone_among_contexts(bad):
+    async def test():
+        model = Together()
+        engine = LocalEngine([model])
+        contexts, gate, _ = await hold_together(model, engine, 3)
+        tasks = await start(
+            *(c.predict(query(v)) for c, v in zip(contexts, (1.0, bad, 2.0)))
+        )
+        gate.open()
+        first, failed, last = await asyncio.gather(*tasks, return_exceptions=True)
+        assert (answers(first), answers(last)) == ([4.0], [8.0])
+        assert isinstance(failed, Exception)
+        assert model.calls == [3, 1, 1, 1]
+        await engine.close()
+
+    run(test())
+
+
+def test_contexts_share_a_call_up_to_the_rows_of_a_batch():
+    async def test():
+        model = Together()
+        engine = LocalEngine([model], max_batch_rows=8)
+        contexts, gate, _ = await hold_together(model, engine, 5)
+        # In one call, each context takes as long as the one with the most rows.
+        sizes = (2, 1, 9, 2, 1)
+        tasks = await start(
+            *(c.predict(query(*[1.0] * n)) for c, n in zip(contexts, sizes))
+        )
+        gate.open()
+        results = await asyncio.gather(*tasks)
+        assert [len(r.values) for r in results] == [*sizes]
+        assert model.calls == [4, 1, 1]
+        await engine.close()
+
+    run(test())
+
+
+def test_contexts_that_would_be_slower_together_are_answered_in_turn():
+    async def test():
+        model = Together(least=3)
+        engine = LocalEngine([model])
+        contexts, gate, _ = await hold_together(model, engine, 4)
+        # Two requests for each context but the last two.
+        asked = [0, 1, 2, 3, 0, 1]
+        tasks = await start(*(contexts[i].predict(query(1.0)) for i in asked))
+        gate.open()
+        results = await asyncio.gather(*tasks)
+        assert [answers(r) for r in results] == [[4.0 + i] for i in asked]
+        assert model.calls == [4]
+        model.calls.clear()
+        gate, _ = await hold_worker(model, contexts[3])
+        model.calls.clear()
+        tasks = await start(*(contexts[i].predict(query(1.0)) for i in (0, 1, 0)))
+        gate.open()
+        assert [answers(r) for r in await asyncio.gather(*tasks)] == [
+            [4.0],
+            [5.0],
+            [4.0],
+        ]
+        assert model.calls == [1, 1]
+        await engine.close()
+
+    run(test())
+
+
+def test_a_context_closed_while_its_request_waited_is_left_out_of_a_call():
+    async def test():
+        model = Together()
+        engine = LocalEngine([model])
+        contexts, gate, _ = await hold_together(model, engine, 3)
+        tasks = await start(*(c.predict(query(1.0)) for c in contexts))
+        tasks[1].cancel()
+        await contexts[1].close()
+        await asyncio.gather(tasks[1], return_exceptions=True)
+        gate.open()
+        assert answers(await tasks[0]) == [4.0]
+        assert answers(await tasks[2]) == [6.0]
+        assert model.calls == [2]
+        await engine.close()
+
+    run(test())
+
+
+def test_the_callers_of_all_contexts_are_waited_for_together():
+    async def test():
+        model = Together()
+        engine = LocalEngine([model])
+        contexts = [await engine.fit(spec((float(i),))) for i in range(8)]
+        model.before_predict = None
+        slow = model.predict_together
+
+        def predict_together(queries):
+            time.sleep(0.02)
+            return slow(queries)
+
+        model.predict_together = predict_together
+
+        async def ask(context):
+            for _ in range(20):
+                await context.predict(query(1.0))
+
+        await asyncio.gather(*map(ask, contexts))
+        # The first call has one context, and then all come back in time for the next.
+        assert len(model.calls) < 40
         await engine.close()
 
     run(test())
@@ -1336,6 +1497,38 @@ def test_one_shot_fits_are_evicted_least_recently_used_first():
         assert answers(await context.predict(query(1.0))) == [7.0]
         gc.collect()
         assert len(model.alive) == 3
+        await engine.close()
+
+    run(test())
+
+
+def test_a_fit_without_memory_runs_again_once_reusable_contexts_are_dropped():
+    async def test():
+        model = FakeModel()
+
+        def full(spec, checkpoint):
+            if len(model.alive) > most:
+                raise OverloadedError("no memory")
+
+        model.during_fit = full
+        engine = LocalEngine([model])
+        most = 3
+        held = await engine.fit(spec((1.0,)))
+        for value in (2.0, 3.0):
+            await engine.predict(spec((value,)), query(1.0), namespace="n")
+        most = 1
+        result = await engine.predict(spec((4.0,)), query(1.0), namespace="n")
+        assert answers(result) == [8.0]
+        assert len(model.fits) == 5  # The last one twice.
+        # Held contexts stay, and with only these, a fit runs once.
+        most = 0
+        for _ in range(2):
+            with pytest.raises(OverloadedError):
+                await engine.fit(spec((5.0,)))
+        assert len(model.fits) == 8
+        assert answers(await held.predict(query(1.0))) == [5.0]
+        most = 1
+        await engine.fit(spec((6.0,)))
         await engine.close()
 
     run(test())
