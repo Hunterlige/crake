@@ -63,10 +63,10 @@ def nbytes(value: object) -> int:
     return 0
 
 
-def in_passes(x: Tensor) -> Sequence[Tensor]:
+def in_passes(x: Tensor, cells: int = _PASS_CELLS) -> Sequence[Tensor]:
     """Splits x [..., rows, columns] by rows, into passes of bounded memory. One pass at
     least, so that no rows get an answer of the right shape."""
-    return x.split(max(1, _PASS_CELLS // max(1, x[..., :1, :].numel())), dim=-2)
+    return x.split(max(1, cells // max(1, x[..., :1, :].numel())), dim=-2)
 
 
 class QASSMax(Module):
@@ -140,6 +140,7 @@ class Attention(Module):
             t.expand(*batch, *t.shape[-3:])
             .reshape(math.prod(batch), *t.shape[-3:])
             .transpose(1, 2)
+            .to(query.dtype)  # A GPU stores half precision.
             for t in (query, *stored)
         )
         # Queries may read only the first of the heads that a context's own rows read.
@@ -241,7 +242,7 @@ def embed_labels(layer: Module, labels: Tensor) -> Tensor:
 
 
 def turns(inv_freq: Tensor, tokens: int) -> Turn:
-    angles = torch.arange(tokens).float()[:, None] * inv_freq
+    angles = torch.arange(tokens, device=inv_freq.device).float()[:, None] * inv_freq
     return angles.cos()[:, None], angles.sin()[:, None]
 
 

@@ -1,6 +1,6 @@
 """Arrow tables to the numbers models read, the same way for every query as for its context."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -118,20 +118,32 @@ class FeatureEncoder:
         missing value or a category the context never had."""
         # Read once: pyarrow builds the list anew each time.
         names = rows.column_names
-        present = set(names)
-        if missing := [n for n in self.features if n not in present]:
-            raise InvalidRequestError(f"rows are missing columns {missing}")
+        self._check(names)
         only_numbers = not self.categories and names == [*self.features]
         if only_numbers and (numbers := _all_floats(rows)) is not None:
             return numbers
         out = np.empty((rows.num_rows, len(self.features)), dtype=np.float64)
-        for i, name in enumerate(self.features):
+        for i, column in enumerate(self._columns(rows)):
+            out[:, i] = column
+        return out
+
+    def columns(self, rows: pa.Table) -> list[npt.NDArray[np.float64]]:
+        """The columns of `encode`, each by itself and copied only where it must be."""
+        self._check(rows.column_names)
+        return [*self._columns(rows)]
+
+    def _check(self, names: Sequence[str]) -> None:
+        present = set(names)
+        if missing := [n for n in self.features if n not in present]:
+            raise InvalidRequestError(f"rows are missing columns {missing}")
+
+    def _columns(self, rows: pa.Table) -> Iterator[npt.NDArray[np.float64]]:
+        for name in self.features:
             column = rows.column(name)
             if name in self.categories:
-                out[:, i] = self._codes(name, column)
+                yield self._codes(name, column)
             else:
-                out[:, i] = floats(name, column)
-        return out
+                yield floats(name, column)
 
     def _codes(self, name: str, column: pa.ChunkedArray) -> npt.NDArray[Any]:
         values = self.categories[name]

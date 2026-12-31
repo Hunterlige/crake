@@ -30,9 +30,9 @@ REPO = "nvidia/Kumo-Tabular"
 REVISION = "3c3e10bbdb590ace29e7026847f92db3c603096d"  # v1.0.1
 
 CLASSES = 10
-_READOUTS = 4
+READOUTS = 4
 _FREQUENCIES = 32
-_SHIFTS = (0, 1, 3)
+SHIFTS = (0, 1, 3)
 """Each cell is embedded with those so many columns on, around the end of the row."""
 
 
@@ -91,7 +91,7 @@ _block = partial(Block, norm=torch.nn.RMSNorm, context_norm=True, head_norm=True
 class CellEmbedding(Module):
     def __init__(self, width: int) -> None:
         super().__init__()
-        group = len(_SHIFTS)
+        group = len(SHIFTS)
         self.num_freq = Parameter(torch.empty(group, _FREQUENCIES))
         self.cat_freq = Parameter(torch.empty(group, _FREQUENCIES))
         self.num_lin = Linear(2 * _FREQUENCIES, width)
@@ -101,7 +101,8 @@ class CellEmbedding(Module):
     def forward(self, x: Tensor, cache: Cache, out: Tensor) -> None:
         """Embeds the cells x [..., rows, columns] into out [..., rows, columns, width]."""
         columns = x.shape[-1]
-        group = (torch.arange(columns)[:, None] + torch.tensor(_SHIFTS)) % columns
+        shifts = torch.tensor(SHIFTS, device=x.device)
+        group = (torch.arange(columns, device=x.device)[:, None] + shifts) % columns
         x = x[..., group]
         missing = x.isnan()
         x = torch.where(missing, cache.means[..., group], x)
@@ -131,7 +132,7 @@ class RowEmbedding(Module):
         self.channels = width
         self.cell_embedding = CellEmbedding(width)
         self.labels = label_layer(classes, width, bias=False)
-        self.readout_token = Parameter(torch.empty(_READOUTS, width))
+        self.readout_token = Parameter(torch.empty(READOUTS, width))
         self.inv_freq = Parameter(torch.empty(width // heads // 2))
         self.col_blocks = ModuleList(
             InducedBlock(
@@ -152,11 +153,11 @@ class RowEmbedding(Module):
         self, x: Tensor, labels: Tensor | None, cache: Cache, checkpoint: Checkpoint
     ) -> Tensor:
         *batch, rows, columns = x.shape
-        tokens = torch.empty(*batch, rows, _READOUTS + columns, self.channels)
-        readouts = tokens[..., :_READOUTS, :]
+        tokens = x.new_empty(*batch, rows, READOUTS + columns, self.channels)
+        readouts = tokens[..., :READOUTS, :]
         readouts[:] = self.readout_token
-        self.cell_embedding(x, cache, tokens[..., _READOUTS:, :])
-        cells = tokens[..., _READOUTS:, :].transpose(-3, -2)
+        self.cell_embedding(x, cache, tokens[..., READOUTS:, :])
+        cells = tokens[..., READOUTS:, :].transpose(-3, -2)
         if labels is not None:
             cells += embed_labels(self.labels, labels)
         turn = turns(self.inv_freq, tokens.shape[-2])
@@ -215,7 +216,7 @@ class KumoNetwork(Module):
 
     def __init__(self, size: Size, classes: int) -> None:
         super().__init__()
-        joined = _READOUTS * size.width
+        joined = READOUTS * size.width
         self.row_embedding = RowEmbedding(size, classes)
         self.row_project = (
             Identity() if joined == size.row_width else Linear(joined, size.row_width)
@@ -247,7 +248,7 @@ def download(size: str, task: Task) -> str:
     return hf_hub_download(REPO, f"{size}/{kind}.pt", revision=REVISION)
 
 
-def load(size: str, task: Task) -> KumoNetwork:
+def load(size: str, task: Task, device: str = "cpu") -> KumoNetwork:
     classified = task is Task.CLASSIFICATION
     path = download(size, task)
     # Mapped, a weight that the loops copy into another layout is never in memory twice.
@@ -261,4 +262,4 @@ def load(size: str, task: Task) -> KumoNetwork:
     with without_values():
         network = KumoNetwork(SIZES[size], CLASSES if classified else 0)
     network.load_state_dict(weights, assign=True)
-    return network.eval()
+    return network.to(device).eval()

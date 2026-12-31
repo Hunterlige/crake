@@ -10,7 +10,7 @@ gives the same inputs. `native/src/kumo_recipe.rs` prepares Kumo-Tabular's queri
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 
 import numpy as np
 import numpy.typing as npt
@@ -34,6 +34,9 @@ _KNOTS = 8192
 _SEARCH_STEPS = 44
 _COLUMNS_AT_ONCE = 32
 """Sorting takes many times a column's memory."""
+
+Matrix = npt.NDArray[np.float64] | Tensor
+"""What `FeatureEncoder.encode` returns, or the same on a GPU, in float32."""
 
 
 class Warp(Protocol):
@@ -60,13 +63,17 @@ class Power:
         count.clamp_(min=1)
         mean = x.nansum(-2, keepdim=True).div_(count)
         constant = _is_constant(_variance(x, mean, count), mean, count)
-        lambdas = _best_lambdas(x, constant, count)
+        lambdas = cls.best_lambdas(x, constant, count)
         x = _yeo_johnson(x, lambdas)
         mean = x.nansum(-2, keepdim=True).div_(count)
         variance = _variance(x, mean, count)
         scale = variance.sqrt()
         scale[_is_constant(variance, mean, count)] = 1.0
         return cls(lambdas, mean, scale)
+
+    @staticmethod
+    def best_lambdas(x: Tensor, constant: Tensor, count: Tensor) -> Tensor:
+        return _best_lambdas(x, constant, count)
 
     def __call__(self, x: Tensor) -> Tensor:
         most = torch.finfo(x.dtype).max
@@ -83,7 +90,7 @@ class Robust:
 
     @classmethod
     def fit(cls, x: Tensor) -> Self:
-        levels = torch.tensor([0.25, 0.5, 0.75], dtype=x.dtype)
+        levels = x.new_tensor([0.25, 0.5, 0.75])
         x, _ = _finite(x)
         parts = x.split(_COLUMNS_AT_ONCE, dim=-1)
         lower, median, upper = torch.cat(
@@ -167,11 +174,14 @@ class Columns:
             self.counts[kept[kept < len(self.counts)]],
         )
 
-    def read(self, matrix: npt.NDArray[np.float64]) -> Tensor:
+    def read(self, matrix: Matrix) -> Tensor:
         """A new table, in float32."""
-        # Not by indexing, which stores the columns one after another, and then sums of
-        # them round differently from sdm's.
-        x = torch.from_numpy(matrix.take(self.features.numpy(), axis=1)).float()
+        if isinstance(matrix, Tensor):
+            x = matrix.index_select(1, self.features)
+        else:
+            # Not by indexing, which stores the columns one after another, and then sums
+            # of them round differently from sdm's.
+            x = torch.from_numpy(matrix.take(self.features.numpy(), axis=1)).float()
         x = torch.where(x.isnan(), self.missing, x)
         if counting := len(self.counts):
             slots = x[:, :counting].long()
@@ -195,7 +205,7 @@ class Steps:
     @classmethod
     def fit(
         cls,
-        matrix: npt.NDArray[np.float64],
+        matrix: Matrix,
         columns: Columns,
         warps: Sequence[type[Warp] | None],
         dtype: torch.dtype,
@@ -215,11 +225,11 @@ class Steps:
         lower, upper = (torch.stack(each) for each in zip(*bounds, strict=True))
         return cls(columns, mean, scale, fitted, lower, upper)
 
-    def tables(self, matrix: npt.NDArray[np.float64]) -> Tensor:
+    def tables(self, matrix: Matrix) -> Tensor:
         """[warps, rows, columns]"""
         x = self.columns.read(matrix).to(self.mean.dtype)
         x = x.sub_(self.mean).div_(self.scale).clamp_(-_LIMIT, _LIMIT)
-        out = torch.empty(len(self.warps), *x.shape)
+        out = torch.empty(len(self.warps), *x.shape, device=x.device)
         for i, warp in enumerate(self.warps):
             warped = x if warp is None else warp(x)
             slack = warped.abs().log1p_()
@@ -245,14 +255,14 @@ class Recipe:
         """[E, C]"""
         return torch.cat([p.columns.categorical for p in self.parts])[self.orders]
 
-    def inputs(self, matrix: npt.NDArray[np.float64]) -> Tensor:
+    def inputs(self, matrix: Matrix) -> Tensor:
         """The encoder's matrix as the network reads it: [E, rows, C]."""
         estimators, columns = self.orders.shape
         if not columns:
-            return torch.empty(estimators, len(matrix), 0)
+            return torch.empty(estimators, len(matrix), 0, device=self.orders.device)
         tables = torch.cat([part.tables(matrix) for part in self.parts], dim=-1)
-        first = torch.arange(estimators)[:, None] % len(tables) * columns
-        order = (self.orders + first).flatten()
+        table = torch.arange(estimators, device=tables.device) % len(tables)
+        order = (self.orders + table[:, None] * columns).flatten()
         x = tables.mT.flatten(0, 1)[order].unflatten(0, (estimators, columns))
         x = x.mT.contiguous()
         return x if self.signs is None else x.mul_(self.signs)
@@ -313,7 +323,7 @@ class Classes:
         scores = scores.gather(-1, self.positions.expand(-1, out.shape[-2], classes))
         scores = scores.mean(dim=0) / self.temperature
         return ClassificationResult(
-            classes=self.names, probabilities=scores.softmax(dim=-1).numpy()
+            classes=self.names, probabilities=_array(scores.softmax(dim=-1))
         )
 
 
@@ -333,7 +343,15 @@ class Numbers:
         if cut := int(self.trimmed * len(out)):
             out = out.sort(dim=0).values[cut:-cut]
         values = out.mean(dim=0) if len(out) > 1 else out[0]
-        return RegressionResult(levels=QUANTILE_LEVELS, values=values.double().numpy())
+        return RegressionResult(levels=QUANTILE_LEVELS, values=_array(values.double()))
+
+
+def _array(x: Tensor) -> npt.NDArray[Any]:
+    if x.is_cuda:
+        # Into page-locked memory, which PyTorch keeps for the next answer. New memory
+        # takes 30 times as long for a regression's thousands of rows.
+        x = torch.empty(x.shape, dtype=x.dtype, pin_memory=True).copy_(x)
+    return x.numpy()
 
 
 def target(spec: ContextSpec) -> tuple[tuple[str, ...] | None, Tensor]:
@@ -441,7 +459,7 @@ def _yeo_johnson_into(
 
 def _best_lambdas(x: Tensor, constant: Tensor, count: Tensor) -> Tensor:
     """The likeliest ones, by a golden-section search of all columns at once."""
-    left, right = (b.masked_fill(constant, 1.0) for b in _lambda_bounds(x))
+    left, right = (b.masked_fill(constant, 1.0) for b in lambda_bounds(x))
     log, positive = x.abs().log1p_(), x >= 0
     jacobian = log.copysign(x).nansum(dim=-2, keepdim=True)
     # Large, and reused by every step.
@@ -477,7 +495,7 @@ def _best_lambdas(x: Tensor, constant: Tensor, count: Tensor) -> Tensor:
     return (left + right).div_(2).masked_fill_(constant, 1.0)
 
 
-def _lambda_bounds(x: Tensor) -> tuple[Tensor, Tensor]:
+def lambda_bounds(x: Tensor) -> tuple[Tensor, Tensor]:
     """Between which no transformed number overflows."""
     largest = x.abs().nan_to_num_(nan=0.0).amax(dim=-2, keepdim=True)
     log = (20 * largest).log1p()
@@ -511,7 +529,7 @@ def _knots(x: Tensor) -> tuple[Tensor, Tensor]:
     # The normal quantile of 1 is infinite.
     ranks.clamp_(max=1 - torch.finfo(x.dtype).eps)
     last = (count - 1).clamp_min(0)
-    at = torch.arange(rows)
+    at = torch.arange(rows, device=x.device)
     if rows <= _KNOTS:
         positions = at.minimum(last)
     else:
@@ -519,7 +537,7 @@ def _knots(x: Tensor) -> tuple[Tensor, Tensor]:
         # spaced normal quantiles.
         distinct = (left == at).cumsum(dim=-1).sub_(1)
         different = distinct.gather(-1, last) + 1
-        steps = torch.arange(_KNOTS)
+        steps = torch.arange(_KNOTS, device=x.device)
         firsts = torch.searchsorted(distinct, steps.minimum(different - 1))
         ends = (
             torch.special.ndtri(ranks[:, :1]),
