@@ -568,6 +568,25 @@ class Unhashable(pa.ExtensionType):
         return isinstance(other, Unhashable)
 
 
+def test_columns_are_checked_again_when_they_change():
+    async def test():
+        async with LocalEngine([FakeModel()]) as engine:
+            context = await engine.fit(spec())
+            expected = answers(await context.predict(query(1.0)))
+            for _ in range(2):  # The second one asks as the first did.
+                assert answers(await context.predict(query(1.0))) == expected
+            swapped = query(1.0).select(["c", "a"])
+            assert answers(await context.predict(swapped)) == expected
+            with pytest.raises(InvalidRequestError, match="missing columns"):
+                await context.predict(query(1.0).select(["a"]))
+            twice = query(1.0).append_column("a", pa.array([9.0]))
+            with pytest.raises(InvalidRequestError, match="twice"):
+                await context.predict(twice)
+            assert answers(await context.predict(query(1.0))) == expected
+
+    run(test())
+
+
 def test_a_column_type_that_cannot_be_hashed_is_answered_like_any_other():
     async def test():
         kind = Unhashable()

@@ -88,12 +88,13 @@ def test_every_engine_of_a_process_shares_the_streams(backend):
     # PyTorch keeps 64 MB for each stream that has multiplied matrices.
     async def test():
         held = []
-        for _ in range(3):
+        for _ in range(5):
             async with LocalEngine([backend]) as engine:
                 small = spec(200, 6, Task.CLASSIFICATION, 1)
                 async with await engine.fit(small) as context:
                     await context.predict(small.rows)
             held.append(torch.cuda.memory_allocated())
-        assert held[2] <= held[0]
+        # The third fit is recorded, and that keeps some memory too.
+        assert held[4] <= held[2]
 
     asyncio.run(test())

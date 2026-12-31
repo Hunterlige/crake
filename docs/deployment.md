@@ -75,6 +75,8 @@ docker run --rm --gpus all -p 127.0.0.1:8000:8000 -v crake-weights:/weights crak
 - a predict is cut into smaller parts, and only if a single row finds no room does its caller get a 503;
 - a fit gets a 503 (`OVERLOADED`) if open sessions hold the memory, or a 422 if the table is too large for the GPU even without them. Before that, Crake drops the contexts kept for reuse and runs the fit once more. The server goes on, and the memory of the failed fit is free again.
 
+**Repeated calls** get faster: from the third predict of about as many rows from the same context, and the third fit of up to 2,048 rows with the same numbers of rows and columns, Crake records the call as a CUDA graph and replays it. The call that records takes some 10 ms longer. The recordings keep some memory beside `--max-context-bytes`, and give it up when the GPU's is full.
+
 **The start** takes a few seconds more than on a CPU, since each model answers once before the server listens. Otherwise the first caller would wait for that.
 
 **Several GPUs** each need a process of their own, with its own `--device cuda:N` and `--port`. They are [replicas](#several-replicas) like any others.

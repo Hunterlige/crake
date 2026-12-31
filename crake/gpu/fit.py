@@ -17,6 +17,7 @@ from torch.nn import Linear, Module, Sequential
 
 from crake.backend import Checkpoint
 from crake.gpu import kernels
+from crake.gpu.graphs import Graphs
 from crake.models.blocks import (
     Block,
     GatedLogScale,
@@ -35,6 +36,13 @@ _CELLS = 1 << 19
 memory: some 2 KB each for the small network and 4 KB for the others."""
 _AHEAD = 2
 """How many steps may be waiting for the GPU when a fit asks whether to go on."""
+
+_REPEATED = 1 << 17
+"""Up to how many tokens a fit is recorded, if its shape comes again and again. With more,
+launching the kernels takes no longer than running them."""
+_REPEATED_ROWS = 2048
+"""And up to how many rows, since a graph keeps the memory of its outputs: 24 KB a row."""
+_GRAPHS = 4
 
 _BATCH = (1 << 16) - 1
 """How many tables of queries, keys and values CUDA lets flash attention take at once."""
@@ -63,6 +71,8 @@ class Fit:
         self.layers = [_Layer(_block(b, Block)) for b in reading.layers]
         cells = embedding.cell_embedding
         self.frequencies = torch.stack([cells.num_freq, cells.cat_freq])
+        self.shifts = torch.tensor(SHIFTS, dtype=torch.int32, device=self.device)
+        self.graphs = Graphs(_GRAPHS)
         # By the outputs of `kernels.waves`. In single precision, since rounding here went
         # furthest into the answers, and this product is small.
         weights = [cells.num_lin.weight, cells.cat_lin.weight]
@@ -88,14 +98,41 @@ class Fit:
                 torch.stack(t).to(self.device)
                 for t in zip(*passes[i : i + together], strict=True)
             )
-            caches.append(self._fit(x, labels, categorical, pace))
+            caches.append(self._stacked(x, labels, categorical, pace))
         return caches[0] if len(caches) == 1 else _joined(caches)
 
-    def _fit(
+    def _stacked(
         self, x: Tensor, labels: Tensor, categorical: Tensor, pace: "_Pace"
     ) -> Cache:
         """Of passes x [passes, rows, columns], with their labels [passes, rows] and which
         columns are categorical [passes, columns]."""
+        mixed = bool(categorical.any())
+        passes, rows, columns = x.shape
+        many = passes * rows > _REPEATED_ROWS
+        if many or passes * rows * (READOUTS + columns) > _REPEATED:
+            return self._fit(x, labels, categorical, pace, mixed)
+
+        def fit(given: Sequence[Tensor]) -> list[Tensor]:
+            x, labels, categorical = given
+            cache = self._fit(x, labels, categorical, _nothing, mixed)
+            stored = (t for each in cache.columns + cache.rows for t in each)
+            return [cache.means, *stored]
+
+        key = (x.shape, x.dtype, labels.dtype, mixed)
+        means, *stored = self.graphs(key, (x, labels, categorical), fit)
+        pace()
+        layers = [Stored(*pair) for pair in zip(stored[::2], stored[1::2], strict=True)]
+        count = len(self.columns)
+        return Cache(categorical, means, layers[:count], layers[count:])
+
+    def _fit(
+        self,
+        x: Tensor,
+        labels: Tensor,
+        categorical: Tensor,
+        pace: Checkpoint,
+        mixed: bool,
+    ) -> Cache:
         x = x.contiguous()  # As Crake's own kernels read it.
         network, embedding = self.network, self.network.row_embedding
         passes, rows, columns = x.shape
@@ -104,7 +141,8 @@ class Fit:
         tokens = x.new_empty(rows, passes, READOUTS + columns, self.width)
         tokens[:, :, :READOUTS] = embedding.readout_token
         marks = embed_labels(embedding.labels, labels).transpose(0, 1)
-        self.embed(x, cache, tokens[:, :, READOUTS:], pace, marks[:, :, None])
+        marks = marks[:, :, None]
+        self.embed(x, cache, tokens[:, :, READOUTS:], pace, mixed, marks)
         turn = turns(embedding.inv_freq, tokens.shape[2])
         steps = max(1, _CELLS // tokens[0, ..., 0].numel())
         for i, (column, row) in enumerate(zip(self.columns, self.rows, strict=True)):
@@ -137,14 +175,13 @@ class Fit:
         cache: Cache,
         out: Tensor,
         pace: Checkpoint,
+        mixed: bool,
         marks: Tensor | None = None,
     ) -> None:
         """The cells x into out [rows, passes, columns, channels]. `marks` of labels are
-        added to them."""
-        shifts = torch.tensor(SHIFTS, dtype=torch.int32, device=x.device)
-        mixed = bool(cache.categorical.any())
+        added to them. `mixed` tells whether any column is categorical."""
         weight = self.mixed if mixed else self.numbers
-        columns = (cache.means, cache.categorical, self.frequencies, shifts)
+        columns = (cache.means, cache.categorical, self.frequencies, self.shifts)
         steps = max(1, _CELLS // x[:, 0].numel())
         for i in range(0, x.shape[1], steps):
             some = slice(i, i + steps)
@@ -266,7 +303,7 @@ class _Columns:
         self.store_points = _part(project, slice(self.channels, None))
         self.tail = _Tail(output)
 
-    def store(self, cells: Tensor, pace: "_Pace") -> Stored:
+    def store(self, cells: Tensor, pace: Checkpoint) -> Stored:
         """Of cells [rows, passes, columns, channels]. [passes x columns, points, heads,
         channels]"""
         rows, passes = cells.shape[:2]
@@ -336,6 +373,10 @@ class _Pace:
         if len(self.steps) > _AHEAD:
             self.steps.popleft().synchronize()
         self.checkpoint()
+
+
+def _nothing() -> None:
+    pass
 
 
 def _joined(caches: list[Cache]) -> Cache:

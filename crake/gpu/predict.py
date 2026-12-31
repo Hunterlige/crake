@@ -7,6 +7,7 @@ them would take many times as long as what they compute. Many rows go through th
 
 import ctypes
 import math
+import weakref
 from collections.abc import Sequence
 from ctypes import c_float, c_int, c_void_p
 from pathlib import Path
@@ -19,6 +20,7 @@ from torch.nn import Linear
 
 from crake.gpu import kernels
 from crake.gpu.fit import Fit
+from crake.gpu.graphs import Graphs
 from crake.models.blocks import Stored, in_passes, turns
 from crake.models.kumo_network import READOUTS, Cache
 
@@ -32,6 +34,12 @@ _TOKENS = 504
 """At most, in a row: the model's 500 features and the readouts."""
 _CELLS_AT_ONCE = 1 << 19
 """How many go through the layers at once, as in a fit."""
+_REPEATED = 1 << 15
+"""Up to how many tokens a predict is recorded, once its context has been asked before. With
+more, launching the kernels no longer takes most of the time."""
+_LEAST = 32
+"""Rows are filled up to this times a power of 2, so that a context has few graphs."""
+_GRAPHS = 64
 
 
 class Predict:
@@ -41,6 +49,7 @@ class Predict:
         able = torch.cuda.get_device_capability(fit.device) >= (8, 0)
         with torch.cuda.device(fit.device), torch.inference_mode():
             self.few = _FewRows(fit.network) if able else None
+        self.graphs = Graphs(_GRAPHS)
 
     def __call__(self, x: Tensor, cache: Cache) -> Tensor:
         """The outputs [passes, rows, outputs] of rows x [passes, rows, columns]."""
@@ -50,11 +59,49 @@ class Predict:
             return torch.empty(len(x), 0, last.out_features, device=self.fit.device)
         with torch.cuda.device(self.fit.device):
             x = x.contiguous()
-            few = self.few
-            if few is not None and few.takes(x.shape[1], cache) < _launches(self.fit):
+            few, key = self.few, self._key(x, cache)
+            alone = math.inf if few is None else few.takes(x.shape[1], cache)
+            if few is not None and alone < _launches(
+                self.fit, replayed=key is not None
+            ):
                 return few(x, cache)
+            faster = few if alone < _launches(self.fit) else None
+            if key is not None:
+                return self._repeated(x, cache, key, faster)
+            if faster is not None:
+                return faster(x, cache)
             parts = in_passes(x.to(self.fit.device), _CELLS_AT_ONCE)
             return torch.cat([_many_rows(self.fit, p, [cache]) for p in parts], dim=1)
+
+    def _key(self, x: Tensor, cache: Cache) -> tuple[Any, int] | None:
+        """Of the graph that answers so many rows, or None if there should be none."""
+        passes, rows, columns = x.shape
+        rows = _LEAST << (-(-rows // _LEAST) - 1).bit_length()
+        if passes * rows * (READOUTS + columns) > _REPEATED or not self.graphs.able():
+            return None
+        # The graphs keep the reference itself, and so learn when the context is gone.
+        return weakref.ref(cache, lambda gone: self.graphs.forget((gone, rows))), rows
+
+    def _repeated(
+        self,
+        x: Tensor,
+        cache: Cache,
+        key: tuple[Any, int],
+        unrecorded: "_FewRows | None",
+    ) -> Tensor:
+        _, rows = key
+        mixed = bool(cache.categorical.any())
+        count = x.shape[1]
+        # Every row's answer is its own, so it does not matter what fills them up.
+        x = F.pad(x, (0, 0, 0, rows - count)).to(self.fit.device)
+        [out] = self.graphs(
+            key,
+            [x],
+            lambda xs: [_many_rows(self.fit, xs[0], [cache], mixed)],
+            unrecorded
+            and (lambda xs: [unrecorded(xs[0][:, :count].contiguous(), cache)]),
+        )
+        return out[:, :count]
 
     def together(self, xs: Sequence[Tensor], caches: Sequence[Cache]) -> list[Tensor]:
         """What each cache's rows give alone, in one call. All must have as many columns, and
@@ -84,13 +131,16 @@ class Predict:
         return launches + 0.028 * layers * len(queries) < alone
 
 
-def _launches(fit: Fit) -> float:
+def _launches(fit: Fit, *, replayed: bool = False) -> float:
     """The milliseconds that `_many_rows` takes for few rows, nearly all for launches."""
-    return 0.17 * (len(fit.columns) + len(fit.layers))
+    return (0.06 if replayed else 0.17) * (len(fit.columns) + len(fit.layers))
 
 
-def _many_rows(fit: Fit, x: Tensor, caches: Sequence[Cache]) -> Tensor:
-    """Of the passes of one cache after those of another."""
+def _many_rows(
+    fit: Fit, x: Tensor, caches: Sequence[Cache], mixed: bool | None = None
+) -> Tensor:
+    """Of the passes of one cache after those of another. `mixed` tells whether any column is
+    categorical, or else the GPU is asked."""
     network, embedding = fit.network, fit.network.row_embedding
     [cache, *others], logs = caches, None
     if others:
@@ -111,7 +161,9 @@ def _many_rows(fit: Fit, x: Tensor, caches: Sequence[Cache]) -> Tensor:
     tokens = x.new_empty(rows, passes, READOUTS + columns, fit.width)
     tokens[:, :, :READOUTS] = embedding.readout_token
     cells = tokens[:, :, READOUTS:]
-    fit.embed(x, cache, cells, _nothing)
+    if mixed is None:
+        mixed = bool(cache.categorical.any())
+    fit.embed(x, cache, cells, _nothing, mixed)
     turn = turns(embedding.inv_freq, tokens.shape[2])
     layers = zip(fit.columns, fit.rows, cache.columns, strict=True)
     for i, (column, row, stored) in enumerate(layers):

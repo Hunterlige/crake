@@ -23,6 +23,7 @@ from crake.api import (
     TooLargeError,
 )
 from crake.backend import Backend, Checkpoint
+from crake.gpu import graphs
 
 
 def check(device: str) -> None:
@@ -71,6 +72,12 @@ def _free_bytes(device: torch.device) -> int:
 # Full memory
 
 
+def _free(device: torch.device) -> None:
+    """What PyTorch and the recorded calls keep for later."""
+    graphs.clear(device)
+    torch.cuda.empty_cache()
+
+
 class _OnDevice(Protocol):
     device: torch.device
 
@@ -90,7 +97,7 @@ def refuse_when_full[C: Callable[..., Any]](fit: C) -> C:
         except torch.OutOfMemoryError:
             pass
         # Only here is the memory of the fit free, since the error's traceback held it.
-        torch.cuda.empty_cache()
+        _free(self.device)
         device = self.device
         free = f"{_free_bytes(device) / 2**30:.1f} GiB free on the GPU"
         contexts = torch.cuda.memory_allocated(device) - _weights.get(device, 0)
@@ -114,7 +121,7 @@ def halve_when_full[C: Callable[..., Any]](predict: C) -> C:
             return predict(self, fitted, rows)
         except torch.OutOfMemoryError:
             pass
-        torch.cuda.empty_cache()
+        _free(self.device)
         if rows.num_rows <= 1:
             raise OverloadedError("the GPU has too little free memory for a predict")
         half = rows.num_rows // 2

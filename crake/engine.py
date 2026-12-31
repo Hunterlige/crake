@@ -202,6 +202,8 @@ class _Entry:
     """How many more batches start without waiting for callers."""
     misses: int = 0
     """How often in a row they did not come."""
+    asked: pa.Schema | None = None
+    """Of the last request's rows, with the features alone."""
 
     @property
     def held(self) -> bool:
@@ -463,7 +465,9 @@ class LocalEngine:
         await self.close()
 
     async def _predict_held(self, entry: _Entry, rows: ArrowTable) -> Result:
-        request = _request(rows, entry.summary.features, self._max_query_rows)
+        features = entry.summary.features
+        request = _request(rows, features, self._max_query_rows, entry.asked)
+        entry.asked = request.rows.schema
         with self._wake:
             self._check_open()
             if entry.closed or entry.expired(request.submitted):
@@ -1138,8 +1142,13 @@ def _summary(spec: ContextSpec) -> ContextSummary:
 
 
 def _request(
-    rows: ArrowTable, features: Mapping[str, ColumnType], max_rows: int
+    rows: ArrowTable,
+    features: Mapping[str, ColumnType],
+    max_rows: int,
+    known: pa.Schema | None = None,
 ) -> _Request:
+    """`known` is the schema of an earlier request's rows about the same features. Callers
+    mostly ask in the same way again, and to compare it takes a tenth of the time."""
     table = as_table(rows)
     if table.num_rows == 0:
         raise InvalidRequestError("there are no rows to predict")
@@ -1148,14 +1157,16 @@ def _request(
             f"one request can ask about {max_rows} rows, not {table.num_rows}; "
             "send several"
         )
-    present = [name for name in table.column_names if name in features]
-    if missing := features.keys() - present:
-        raise InvalidRequestError(f"rows are missing columns {sorted(missing)}")
-    if len(present) > len(features):
-        raise InvalidRequestError("rows name a feature twice")
-    return _Request(
+    if known is None or not table.schema.equals(known, check_metadata=True):
+        present = [name for name in table.column_names if name in features]
+        if missing := features.keys() - present:
+            raise InvalidRequestError(f"rows are missing columns {sorted(missing)}")
+        if len(present) > len(features):
+            raise InvalidRequestError("rows name a feature twice")
         # Requests that differ only in the rest can now merge.
-        rows=table.select([*features]).replace_schema_metadata(None),
+        table = table.select([*features]).replace_schema_metadata(None)
+    return _Request(
+        rows=table,
         reply=_Reply(asyncio.get_running_loop().create_future()),
         submitted=monotonic(),
         size=table.num_rows,
