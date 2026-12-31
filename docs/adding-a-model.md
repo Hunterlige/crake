@@ -117,7 +117,7 @@ To serve the model over HTTP it has to be part of the package:
        return []
    ```
 
-   This is where a real model loads its weights. `download` fetches them without loading, for `crake download`, and returns their files. Pin their revision, so that answers do not change on their own.
+   This is where a real model loads its weights. If it can run on a GPU, `load` also takes a `device`, and `_ON_GPU` in `crake/models/__init__.py` names the module; `crake/gpu/device.py` has what its `fit` and `predict` need when the GPU's memory is full. `download` fetches them without loading, for `crake download`, and returns their files. Pin their revision, so that answers do not change on their own.
 2. Add `"toy": "toy"` to `MODULES` in `crake/models/__init__.py`: the model's id, and the name of the module.
 3. If it needs packages, add an extra with its name to `pyproject.toml`. Pin them tightly if you use their private functions. The toy needs none.
 4. Add a row to the table of models in the README, with the license of the weights.

@@ -44,6 +44,41 @@ print(f"{fitted.nbytes / 2**20:.0f} MiB")
 
 When sessions fill the first budget, or requests the second, the server answers 503 with the code `OVERLOADED`. Delete sessions, raise the budget or add a replica.
 
+## GPU
+
+Kumo-Tabular runs on an NVIDIA GPU with `--device cuda`, or `--device cuda:1` for the second one. The other models run on the CPU only, so serve them from another process.
+
+```bash
+crake serve kumo-tabular-small --device cuda
+```
+
+**PyTorch and the driver** have to match. `nvidia-smi` shows the driver's version, and `crake serve` says so if it is too old.
+
+| Driver | GPUs | Installation on Linux |
+| --- | --- | --- |
+| 580 or newer | Turing or newer | `pip install crake`. Since version 2.11, the PyTorch on PyPI is built for CUDA 13 |
+| 525 to 579 | Turing or newer | first `pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cu129`, the last PyTorch for CUDA 12.9, then `pip install crake` |
+
+`uv pip install crake --torch-backend=auto` picks a PyTorch for the driver on its own. PyTorch brings its CUDA libraries, some 3 GB, so CUDA itself need not be installed. On Windows, PyPI has PyTorch for the CPU only: take it from PyTorch's index there too. A checkout with `uv sync` also gets the CPU build on Linux.
+
+**With Docker**, the host needs the driver and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html):
+
+```bash
+docker build --build-arg TORCH=2.16.0+cu132 -t crake-cuda .  # 2.13.0+cu129 for an older driver
+docker run --rm --gpus all -p 127.0.0.1:8000:8000 -v crake-weights:/weights crake-cuda kumo-tabular-small --device cuda
+```
+
+**Answers** differ slightly from the CPU's, since fits, and predicts of many rows, compute in half precision. On `adult`, `digits`, `breast_cancer`, `wine` and `diabetes` that moved log loss by less than 0.0002 and single probabilities by up to 0.02; on a larger part of `adult`, by up to 0.05. A row can also get a slightly different answer alone than among many. Where answers must repeat exactly, serve from the CPU.
+
+**Memory** on the GPU holds the weights, the contexts, and what fits and predicts need while they run. `--max-context-bytes` is by default half of what is free once the models are loaded; the other half is for the running calls, and a fit can need several times what its context keeps. Set it yourself if other programs use the same GPU. When the memory is full all the same:
+
+- a predict is cut into smaller parts, and only if a single row finds no room does its caller get a 503;
+- a fit gets a 503 (`OVERLOADED`) if open sessions hold the memory, or a 422 if the table is too large for the GPU even without them. Before that, Crake drops the contexts kept for reuse and runs the fit once more. The server goes on, and the memory of the failed fit is free again.
+
+**The start** takes a few seconds more than on a CPU, since each model answers once before the server listens. Otherwise the first caller would wait for that.
+
+**Several GPUs** each need a process of their own, with its own `--device cuda:N` and `--port`. They are [replicas](#several-replicas) like any others.
+
 ## Threads
 
 The engine runs one model call at a time, and `--threads` sets how many cores that call uses. More threads help fits, large predicts and many estimators. A single row uses only as many as help it: at most 2 on Apple silicon, whose cores share their matrix units, and at most 8 on x86. Measure with your own tables; `metadata.timing_seconds` in each answer splits the time into `queued`, `fit` and `predict`.

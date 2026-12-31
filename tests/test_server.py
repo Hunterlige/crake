@@ -1985,7 +1985,9 @@ def test_command_line(monkeypatch):
                 served.append(answer.status_code)
 
     monkeypatch.setattr(server, "LocalEngine", Engine)
-    monkeypatch.setattr(server.models, "load", lambda name, task: f"backend {name}")
+    monkeypatch.setattr(
+        server.models, "load", lambda name, task, device: f"backend {name}"
+    )
     monkeypatch.setattr(server.uvicorn.Server, "serve", serve)
     monkeypatch.setattr("torch.set_num_threads", threads.append)
     monkeypatch.setattr(server, "_check_port", lambda host, port: None)
@@ -2008,7 +2010,7 @@ def test_command_line(monkeypatch):
 
 
 def test_expected_failures_to_start_take_one_line(monkeypatch, capsys):
-    def refuse(name: str, task: Task | None) -> None:
+    def refuse(*_: object) -> None:
         raise ModelNotFoundError("accept the terms first")
 
     monkeypatch.setattr(server.models, "load", refuse)
@@ -2034,7 +2036,7 @@ def test_ctrl_c_stops_the_loading_of_models(monkeypatch):
         signal.signal(signal.SIGINT, before)
 
 
-def test_the_task_to_load_is_passed_on(monkeypatch):
+def test_the_task_and_device_to_load_are_passed_on(monkeypatch):
     seen = []
 
     def refuse(*asked: object) -> None:
@@ -2042,11 +2044,15 @@ def test_the_task_to_load_is_passed_on(monkeypatch):
         raise ModelNotFoundError("enough")
 
     monkeypatch.setattr(server.models, "load", refuse)
-    for options in ([], ["--task", "regression"]):
+    for options in ([], ["--task", "regression"], ["--device", "cuda:1"]):
         with pytest.raises(SystemExit):
             server.main(["kumo-tabular-small", "--port", "0", *options])
     name = "kumo-tabular-small"
-    assert seen == [(name, None), (name, Task.REGRESSION)]
+    assert seen == [
+        (name, None, "cpu"),
+        (name, Task.REGRESSION, "cpu"),
+        (name, None, "cuda:1"),
+    ]
     with pytest.raises(SystemExit, match="2"):
         server.main(["kumo-tabular-small", "--task", "survival"])
 

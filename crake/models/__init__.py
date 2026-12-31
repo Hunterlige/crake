@@ -20,13 +20,25 @@ MODULES = {
 }
 # Those with a network for each task, whose functions also take the task to load alone.
 _NETWORK_PER_TASK = {"kumo"}
+# Those whose `load` also takes the GPU to run on.
+_ON_GPU = {"kumo"}
 
 
-def load(model_id: str, task: Task | None = None) -> Backend[Any]:
+def load(model_id: str, task: Task | None = None, device: str = "cpu") -> Backend[Any]:
     """With `task`, only its network is loaded, and the model refuses other tasks. That
-    saves the memory of the others."""
+    saves the memory of the others. `device` is cpu, cuda or, for one of several GPUs,
+    cuda:N."""
     module = _module(model_id, task)
-    return module.load(model_id) if task is None else module.load(model_id, task)
+    options = {} if task is None else {"task": task}
+    if device == "cpu":
+        return module.load(model_id, **options)
+    if MODULES[model_id] not in _ON_GPU:
+        able = [i for i, name in MODULES.items() if name in _ON_GPU]
+        raise CrakeError(f"{model_id} runs on the CPU only; on a GPU, only {able} do")
+    # Imported here, since it imports torch, which not every model needs.
+    from crake.gpu.device import prepare
+
+    return prepare(lambda: module.load(model_id, **options, device=device), device)
 
 
 def download(model_id: str, task: Task | None = None) -> list[str]:

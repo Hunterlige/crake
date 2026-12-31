@@ -29,6 +29,8 @@ A fast inference engine for tabular foundation models, which predict from a tabl
 pip install crake
 ```
 
+Kumo-Tabular also runs on an NVIDIA GPU, with `crake serve kumo-tabular-small --device cuda`. On Linux, pip installs what that needs, if the driver is version 580 or newer; [here](https://github.com/Hunterlige/crake/blob/main/docs/deployment.md#gpu) is what to do otherwise.
+
 ## Quickstart
 
 Start a server, and leave it running. The first start downloads the model's weights from Hugging Face; `crake download kumo-tabular-small` fetches them ahead of time.

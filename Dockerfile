@@ -4,6 +4,10 @@
 #   docker build -t crake .
 #   docker run --rm -p 127.0.0.1:8000:8000 -v crake-weights:/weights crake
 # Another model, any but TabPFN: docker run ... tabdpt-1.3
+# For an NVIDIA GPU, with driver 580 or newer and the NVIDIA Container Toolkit:
+#   docker build --build-arg TORCH=2.16.0+cu132 -t crake-cuda .
+#   docker run --gpus all ... crake-cuda kumo-tabular-small --device cuda
+# With an older driver, from 525: TORCH=2.13.0+cu129
 
 FROM ghcr.io/astral-sh/uv:0.12.17@sha256:10787c682e4184e4f290de1171fd4703dc63de99221f10fe1c99002ce7fa9acc AS uv
 FROM rust:1.100-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS rust
@@ -23,6 +27,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY . .
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
+# The lock file has PyTorch for the CPU. Another build brings gigabytes of CUDA libraries.
+ARG TORCH=
+RUN --mount=type=cache,target=/root/.cache/uv \
+    [ -z "$TORCH" ] || uv pip install --python .venv "torch==$TORCH" \
+        --index "https://download.pytorch.org/whl/${TORCH#*+}"
 
 FROM python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 RUN useradd --create-home --uid 10001 crake && install -d -o crake -g crake /weights

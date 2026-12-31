@@ -1884,6 +1884,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="load Kumo-Tabular for this task alone, which saves the memory of its other "
         "network (default: both)",
     )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="cpu, cuda or, for one of several GPUs, cuda:N (default: %(default)s). Only "
+        "Kumo-Tabular runs on a GPU",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=_port, default=8000)
     parser.add_argument(
@@ -1918,8 +1924,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--max-context-bytes",
         type=_positive,
-        default=DEFAULT_MAX_BYTES,
-        help="memory for fitted contexts, besides the weights (default: %(default)s)",
+        help="memory for fitted contexts, besides the weights (default: "
+        f"{DEFAULT_MAX_BYTES}, or half of what the weights leave free on a GPU)",
     )
     args = parser.parse_args(argv)
     if args.threads is not None:
@@ -1929,7 +1935,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         _check_port(args.host, args.port)
         # Not in the event loop, which would hold back Ctrl-C until all are loaded.
-        backends = [_load(name, args.task) for name in dict.fromkeys(args.model)]
+        backends = [
+            _load(name, args.task, args.device) for name in dict.fromkeys(args.model)
+        ]
+        if args.max_context_bytes is None:
+            args.max_context_bytes = _default_max_bytes(args.device)
         asyncio.run(_serve(args, backends), loop_factory=_new_event_loop)
     except CrakeError as e:
         parser.exit(1, f"{parser.prog}: error: {e}\n")
@@ -1963,10 +1973,18 @@ def _check_port(host: str, port: int) -> None:
         raise CrakeError(f"can't listen on {host!r}, port {port}: {why}")
 
 
-def _load(name: str, task: Task | None) -> Backend[Any]:
+def _load(name: str, task: Task | None, device: str) -> Backend[Any]:
     print(f"Loading {name}; the first time downloads its weights", file=sys.stderr)
     with explained(name):
-        return models.load(name, task)
+        return models.load(name, task, device)
+
+
+def _default_max_bytes(device: str) -> int:
+    if device == "cpu":
+        return DEFAULT_MAX_BYTES
+    from crake.gpu.device import default_max_bytes
+
+    return default_max_bytes(device)
 
 
 async def _serve(args: argparse.Namespace, backends: Sequence[Backend[Any]]) -> None:

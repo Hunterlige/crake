@@ -44,7 +44,7 @@ Two limits follow from this. A model call that has started runs to its end. And 
 
 ## Memory
 
-Fitted contexts share a budget, 4 GiB unless you change it. There are two kinds:
+Fitted contexts share a budget, 4 GiB unless you change it, or on a GPU, with `crake serve`, half of what the weights leave free. There are two kinds:
 
 | | Made by | Leaves memory when |
 | --- | --- | --- |
@@ -63,6 +63,6 @@ A `namespace` separates tenants. A context can be used only from the namespace t
 
 ## What it does not do
 
-- Run on GPUs.
+- Run models other than Kumo-Tabular on a GPU, or one model on several GPUs.
 - Merge queries of different contexts into one call.
 - Move contexts to disk, or share them between processes.
