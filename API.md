@@ -1,10 +1,50 @@
 # Crake API
 
-Two layers. The **engine API** (`crake/api.py`) is Python. The **HTTP API** is a thin translation onto it, in the shape of NVIDIA's NIM, and the **scikit-learn client** uses the HTTP API.
+Two layers. The **engine API** (`crake/api.py`) is Python. The **HTTP API** is a thin translation onto it, in the shape of NVIDIA's NIM. The **scikit-learn client** uses the HTTP API, or the engine in its own process.
 
 Scope: classification, regression, survival and treatment effects over one table. Relational and forecasting models need other inputs and are left out. The [README](README.md) lists the models.
 
+## Without a server
+
+`LocalClient` runs models in your process, and each call waits for its answer:
+
+```python
+import pyarrow as pa
+
+from crake import LocalClient
+from crake.api import ColumnType, ContextSpec, Task
+
+labeled = pa.table({"age": [25, 47, 22, 60], "churned": ["yes", "no", "yes", "no"]})
+spec = ContextSpec(
+    model="kumo-tabular-small",
+    task=Task.CLASSIFICATION,
+    rows=labeled,
+    target="churned",
+    features={"age": ColumnType.NUMERICAL},
+)
+
+with LocalClient() as client:
+    context = client.fit(spec)
+    result = context.predict(pa.table({"age": [31]}))
+    print(result.labels(), result.probabilities)
+```
+
+`AsyncLocalClient` is the same for asyncio:
+
+```python
+async with AsyncLocalClient() as client:
+    context = await client.fit(spec)
+    result = await context.predict(pa.table({"age": [31]}))
+```
+
+- **Which one:** a call of `LocalClient` in a coroutine holds up the event loop until its answer is there, which for a large fit can take minutes. `AsyncLocalClient` loads and runs models in other threads. Neither makes fits parallel: a client runs one at a time.
+- **Loading:** a model is loaded when it is first used, and stays until the client is closed. `client.load(name)` does it ahead of time. Each client loads its own, so make one and share it: threads, estimators and their clones can all use it. Worker processes, such as joblib's, each load their own.
+- **Contexts** share 4 GiB unless `max_bytes` says otherwise. One is released when it is closed or garbage collected.
+- **Models of your own:** `LocalClient(backends=[...])`.
+
 ## Engine API
+
+The clients above run on this. Use it to hold several tenants apart, or to let contexts expire.
 
 ```python
 import asyncio
@@ -71,7 +111,7 @@ Survival answers that depend on a time after the context's longest one are NaN: 
 | A request for more than 1,024 rows, or 4,096 on a GPU, is cut into batches, and other contexts are served between them. More than 16,384 rows are refused | A long predict would block everyone. A regression answers each row with 8 KB, so a small request could take gigabytes. |
 | `namespace` isolates tenants, for one-shot reuse as well as handles | A fast answer would reveal that another tenant sent the same rows. |
 | No "add rows to a context" | Every row attends to every other, so it would be a full refit. |
-| Async only | Batching needs many calls waiting at once. |
+| Async, but for `LocalClient` | Batching needs many calls waiting at once. Those may also come from several threads that share a `LocalClient`. |
 
 ## scikit-learn client
 
@@ -83,10 +123,17 @@ clf.fit(X_train, y_train)  # fits the table once, on the server
 clf.predict_proba(X_test)  # sends only the new rows
 ```
 
+Without a server, give it a `LocalClient` instead:
+
+```python
+clf = CrakeClassifier(client=LocalClient())
+```
+
 `CrakeRegressor` adds `predict_quantiles`. Both work in pipelines and cross-validation, and take text, categories and missing values as they are. Tables may come from polars, pandas, DuckDB, pyarrow or any library with Arrow's PyCapsule interface, and none of them but pyarrow has to be installed. A polars `LazyFrame` has to be collected first. The engine API takes the same tables, but no arrays. Survival and treatment effects have no estimator yet.
 
-- **Model:** the server's first model unless `model=` names one.
+- **Model:** the server's first model unless `model=` names one. For a `LocalClient` that is `kumo-tabular-small`.
 - **Address and key:** `CRAKE_BASE_URL` and `CRAKE_API_KEY`, unless given to the client. The key is never saved with an estimator.
+- **Saving:** a pickled estimator holds its training rows, not the weights. With a `LocalClient`, all that one process unpickles share the weights.
 - **Lifetime:** the server's copy is deleted with the estimator. If the server drops it earlier, the next predict fits it again from the training rows the estimator keeps.
 - **Not read:** dates and infinite values are refused. Dates stored as text are read as categories, which rarely helps: convert them to numbers, such as year, month and weekday.
 - **Large queries** are sent in parts of at most 8,192 rows, and fewer for many classes or quantiles.

@@ -1,6 +1,6 @@
-"""scikit-learn estimators whose work happens on a Crake server."""
+"""scikit-learn estimators whose work happens on a Crake server, or in a `LocalClient`."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Self
 
 import numpy as np
@@ -16,8 +16,16 @@ from sklearn.utils.validation import (
     validate_data,
 )
 
-from crake.api import ColumnType, ContextNotFoundError, Task, level_name
+from crake.api import (
+    ColumnType,
+    ContextNotFoundError,
+    ContextSpec,
+    CrakeError,
+    Task,
+    level_name,
+)
 from crake.client import CrakeClient, Session, finite_floats
+from crake.local import BlockingContext, LocalClient
 from crake.tables import plain
 
 # pyarrow generates its compute functions at import, so type checkers can't see them.
@@ -32,13 +40,15 @@ are the numbers of the answer."""
 
 class _CrakeEstimator(BaseEstimator):
     _task: Task
+    _session: Any
+    """A `Session` or a `BlockingContext`, or None in a copy."""
 
     def __init__(
         self,
         model: str | None = None,
         *,
         num_estimators: int | None = None,
-        client: CrakeClient | None = None,
+        client: CrakeClient | LocalClient | None = None,
     ) -> None:
         self.model = model
         self.num_estimators = num_estimators
@@ -57,9 +67,12 @@ class _CrakeEstimator(BaseEstimator):
         return {**state, "_session": None}
 
     def _fit(self, x: Any, y: npt.NDArray[Any]) -> Self:
-        if self.client is not None and not isinstance(self.client, CrakeClient):
+        if self.client is not None and not isinstance(
+            self.client, (CrakeClient, LocalClient)
+        ):
             raise TypeError(
-                'client must be a CrakeClient, as in CrakeClient("http://...")'
+                'client must be a CrakeClient, as in CrakeClient("http://..."), '
+                "or a LocalClient"
             )
         if self.model is not None and not isinstance(self.model, str):
             raise TypeError("model must be the name of a model")
@@ -81,7 +94,21 @@ class _CrakeEstimator(BaseEstimator):
         self._session = self._open(client)
         return self
 
-    def _open(self, client: CrakeClient) -> Session:
+    def _open(self, client: CrakeClient | LocalClient) -> Session | BlockingContext:
+        if isinstance(client, LocalClient):
+            estimators: Any = self.num_estimators
+            if isinstance(estimators, np.integer):  # As of a parameter grid.
+                estimators = estimators.item()
+            return client.fit(
+                ContextSpec(
+                    model=self.model_,
+                    task=self._task,
+                    rows=self._context,
+                    target="y",
+                    features=self._features,
+                    num_estimators=estimators,
+                )
+            )
         return client.fit(
             self._context,
             target="y",
@@ -91,8 +118,17 @@ class _CrakeEstimator(BaseEstimator):
             num_estimators=self.num_estimators,
         )
 
-    def _predict(self, x: Any, width: int, **output: Any) -> list[dict[str, Any]]:
-        """`width` is how many numbers answer one row."""
+    def _predict(
+        self,
+        x: Any,
+        width: int,
+        from_result: Callable[[Any], npt.NDArray[Any]],
+        from_item: Callable[[dict[str, Any]], Any],
+        **output: Any,
+    ) -> npt.NDArray[np.float64]:
+        """`width` is how many numbers answer one row. A `LocalClient` answers with a result
+        for many rows, and a server with an item for each, which holds what `output` asks.
+        """
         check_is_fitted(self)
         given = self._read(x, reset=False)
         ready = finite_floats([values for _, values in given])
@@ -108,19 +144,28 @@ class _CrakeEstimator(BaseEstimator):
         )
         step = rows.num_rows * _REQUEST_BYTES // max(rows.nbytes, 1)
         step = max(1, min(step, _REQUEST_ROWS, _REQUEST_CELLS // max(width, 1)))
-        items: list[dict[str, Any]] = []
+        parts = []
         for start in range(0, rows.num_rows, step):
-            items += self._predict_rows(rows.slice(start, step), output)
-        return items
+            answer = self._predict_rows(rows.slice(start, step), output)
+            if isinstance(answer, list):
+                part = np.array([from_item(item) for item in answer], np.float64)
+            else:
+                part = from_result(answer).astype(np.float64)
+                if not np.isfinite(part).all():  # A server refuses these itself.
+                    raise CrakeError(
+                        "the model answered with a number that is not finite"
+                    )
+            parts.append(part)
+        return np.concatenate(parts)
 
-    def _predict_rows(self, rows: pa.Table, output: Any) -> list[dict[str, Any]]:
+    def _predict_rows(self, rows: pa.Table, output: Any) -> Any:
         if self._session is not None:
             try:
-                return self._session.predict(rows, **output)
+                return _ask(self._session, rows, output)
             except ContextNotFoundError:
-                pass  # Expired, or the server restarted.
+                pass  # Expired, or the server restarted, or this process is a fork.
         self._session = self._open(self.client or CrakeClient())
-        return self._session.predict(rows, **output)
+        return _ask(self._session, rows, output)
 
     def _read(self, x: Any, *, reset: bool) -> list[tuple[Any, pa.ChunkedArray]]:
         """The name and values of each feature."""
@@ -147,8 +192,14 @@ class _CrakeEstimator(BaseEstimator):
         return [(name, _to_arrow(name, column)) for name, column in x.items()]
 
 
+def _ask(session: Session | BlockingContext, rows: pa.Table, output: Any) -> Any:
+    if isinstance(session, BlockingContext):
+        return session.predict(rows)
+    return session.predict(rows, **output)
+
+
 class CrakeClassifier(ClassifierMixin, _CrakeEstimator):
-    """Classification on a Crake server.
+    """Classification on a Crake server, or in this process with a `LocalClient`.
 
     `fit` sends the table, which the server fits once and keeps; predictions send only
     their own rows. Tables may come from polars, pandas, DuckDB, pyarrow or any library
@@ -156,9 +207,9 @@ class CrakeClassifier(ClassifierMixin, _CrakeEstimator):
     booleans and categories as categorical. Missing values are allowed.
 
     Args:
-        model: A model id the server serves. Default: the server's default model.
-        num_estimators: More is more accurate and slower. Default: the server's choice.
-        client: Default `CrakeClient()`.
+        model: A model id the client answers to. Default: the first of its `models()`.
+        num_estimators: More is more accurate and slower. Default: the model's own.
+        client: Default `CrakeClient()`, which needs a server. `LocalClient()` does not.
     """
 
     _task = Task.CLASSIFICATION
@@ -174,10 +225,15 @@ class CrakeClassifier(ClassifierMixin, _CrakeEstimator):
 
     def predict_proba(self, X: Any) -> npt.NDArray[np.float64]:
         check_is_fitted(self)
-        items = self._predict(X, len(self.classes_), fields=["probabilities"])
         codes = [str(code) for code in range(len(self.classes_))]
-        return np.array(
-            [[item["probabilities"][code] for code in codes] for item in items]
+        return self._predict(
+            X,
+            len(codes),
+            lambda result: result.probabilities[
+                :, [result.classes.index(code) for code in codes]
+            ],
+            lambda item: [item["probabilities"][code] for code in codes],
+            fields=["probabilities"],
         )
 
     def predict(self, X: Any) -> npt.NDArray[Any]:
@@ -186,7 +242,7 @@ class CrakeClassifier(ClassifierMixin, _CrakeEstimator):
 
 
 class CrakeRegressor(RegressorMixin, _CrakeEstimator):
-    """Regression on a Crake server. See `CrakeClassifier`."""
+    """Regression. See `CrakeClassifier`."""
 
     _task = Task.REGRESSION
 
@@ -201,8 +257,13 @@ class CrakeRegressor(RegressorMixin, _CrakeEstimator):
 
     def predict(self, X: Any) -> npt.NDArray[np.float64]:
         """The mean of each row's predicted distribution."""
-        items = self._predict(X, 1, fields=["prediction"])
-        return np.array([item["prediction"] for item in items], dtype=np.float64)
+        return self._predict(
+            X,
+            1,
+            lambda result: result.mean(),
+            lambda item: item["prediction"],
+            fields=["prediction"],
+        )
 
     def predict_quantiles(
         self,
@@ -210,11 +271,15 @@ class CrakeRegressor(RegressorMixin, _CrakeEstimator):
         quantiles: Sequence[float] = (0.05, 0.5, 0.95),
     ) -> npt.NDArray[np.float64]:
         """[rows, quantiles], in the order given: by default a 90% interval and the median."""
-        items = self._predict(
-            X, len(quantiles), fields=["quantiles"], quantile_levels=quantiles
-        )
         names = [level_name(level) for level in quantiles]
-        return np.array([[item["quantiles"][name] for name in names] for item in items])
+        return self._predict(
+            X,
+            len(names),
+            lambda result: result.quantiles(quantiles),
+            lambda item: [item["quantiles"][name] for name in names],
+            fields=["quantiles"],
+            quantile_levels=quantiles,
+        )
 
 
 def _labels(estimator: Any, y: Any) -> npt.NDArray[Any]:

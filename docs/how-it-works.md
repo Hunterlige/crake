@@ -19,7 +19,7 @@ The split also makes merging safe. As queries do not read each other, a row gets
 
 ## Two threads
 
-Callers are asyncio tasks. They put requests in queues. One thread runs every predict, and another every fit:
+Callers are asyncio tasks, or threads that share a `LocalClient`. They put requests in queues. One thread runs every predict, and another every fit:
 
 ```text
 callers ──► queries, by context ──► predict thread ──► model ──► answers

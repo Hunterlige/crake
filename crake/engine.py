@@ -1,10 +1,11 @@
 """The engine: many contexts and callers over two threads that run every model.
 
-Callers are asyncio tasks. They queue work under a lock that is only ever held for
-bookkeeping. One thread, the worker, runs all predicts, answers through each caller's event
-loop, stores fits and counts their bytes. The other runs the fits it is given, one at a
-time, so predicts and a fit share the CPU and not a thread. A third does nothing but undo
-a side effect of giving these two their numbers of threads.
+Callers are asyncio tasks, or threads that wait for their answer. They queue work under a
+lock that is only ever held for bookkeeping. One thread, the worker, runs all predicts,
+answers through each caller's event loop, stores fits and counts their bytes. The other
+runs the fits it is given, one at a time, so predicts and a fit share the CPU and not a
+thread. A third does nothing but undo a side effect of giving these two their numbers of
+threads.
 """
 
 import asyncio
@@ -14,6 +15,7 @@ import sys
 import threading
 from collections import OrderedDict, deque
 from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain
@@ -88,12 +90,16 @@ class _Abandoned(BaseException):
 class _Reply[T]:
     """Where the worker sends one caller's answer."""
 
-    future: asyncio.Future[T] | None
-    """None once the caller has stopped waiting."""
+    future: asyncio.Future[T] | Future[T] | None
+    """Of asyncio for a task, and of `concurrent.futures` for a thread. None once the caller
+    has stopped waiting."""
 
     def send(self, answer: T | BaseException) -> None:
         future = self.future
         if future is None:
+            return
+        if isinstance(future, Future):
+            _settle(future, answer)
             return
         try:
             future.get_loop().call_soon_threadsafe(_settle, future, answer)
@@ -102,7 +108,7 @@ class _Reply[T]:
 
     async def wait(self) -> T:
         future = self.future
-        assert future is not None
+        assert isinstance(future, asyncio.Future)
         try:
             return await future
         finally:
@@ -111,12 +117,24 @@ class _Reply[T]:
             self.future = None
             del future
 
+    def wait_blocking(self) -> T:
+        future = self.future
+        assert isinstance(future, Future)
+        try:
+            return future.result()
+        finally:
+            self.future = None
+            del future
+
 
 def _send(answers: Iterable[tuple[_Reply[Any], object]]) -> None:
     """As each reply's own `send`, but each event loop wakes up once for all of its own."""
     by_loop: dict[asyncio.AbstractEventLoop, list[tuple[Any, object]]] = {}
     for reply, answer in answers:
-        if (future := reply.future) is not None:
+        future = reply.future
+        if isinstance(future, Future):
+            _settle(future, answer)
+        elif future is not None:
             by_loop.setdefault(future.get_loop(), []).append((future, answer))
     for loop, settled in by_loop.items():
         try:
@@ -130,7 +148,7 @@ def _settle_all(answers: list[tuple[asyncio.Future[Any], object]]) -> None:
         _settle(future, answer)
 
 
-def _settle(future: asyncio.Future[Any], answer: object) -> None:
+def _settle(future: asyncio.Future[Any] | Future[Any], answer: object) -> None:
     if future.done():
         return
     if isinstance(answer, BaseException):
@@ -174,7 +192,6 @@ class _Call(NamedTuple):
 class _Entry:
     """One fit: queued, running or stored."""
 
-    backend: Backend[Any]
     summary: ContextSummary
     namespace: str | None
     spec: ContextSpec | None
@@ -256,7 +273,14 @@ class LocalContext:
     async def predict(self, rows: ArrowTable) -> Result:
         return await self._engine._predict_held(self._entry, rows)
 
+    def predict_blocking(self, rows: ArrowTable) -> Result:
+        """As `predict`, but the calling thread waits for the answer."""
+        return self._engine._predict_held_blocking(self._entry, rows)
+
     async def close(self) -> None:
+        self.close_blocking()
+
+    def close_blocking(self) -> None:
         self._engine._close_held(self._entry)
 
     async def __aenter__(self) -> Self:
@@ -289,17 +313,7 @@ class LocalEngine:
         max_query_rows: how many rows one request may ask about. A regression answers
             each with 8 KB.
         """
-        self._backends: dict[str, Backend[Any]] = {}
-        for backend in backends:
-            if backend.info.id in self._backends:
-                raise ValueError(f"two models are named {backend.info.id!r}")
-            self._backends[backend.info.id] = backend
-        infos = []
-        for backend in backends:
-            free = [a for a in backend.info.aliases if a not in self._backends]
-            self._backends |= dict.fromkeys(free, backend)
-            infos.append(replace(backend.info, aliases=tuple(free)))
-        self._infos = tuple(infos)
+        self._backends, self._infos = _by_name(backends)
         self._streams = _streams(backends)
         self._max_bytes = max_bytes
         self._max_batch_rows = max_batch_rows
@@ -326,6 +340,9 @@ class LocalEngine:
         """Until its outcome is dealt with, so that only one fit at a time uses memory."""
         self._outcome: tuple[Any, int] | None = None
         """What that fit returned and its bytes, or what it raised."""
+        # Not guarded by it, as `let_go` explains:
+        self._let_go: SimpleQueue[_Entry | None] = SimpleQueue()
+        """Contexts to close, or None for the engine."""
         # Written by the worker, and read without the lock, since a fit that reads an old
         # value only has the wrong number of threads until its next checkpoint:
         self._predict_threads = 0
@@ -370,6 +387,12 @@ class LocalEngine:
     def models(self) -> Sequence[ModelInfo]:
         return self._infos
 
+    def add(self, backend: Backend[Any]) -> None:
+        """Serve one more model. Not for several threads at once."""
+        self._streams |= _streams([backend])
+        served = [self._backends[info.id] for info in self._infos]
+        self._backends, self._infos = _by_name([*served, backend])
+
     def is_running(self) -> bool:
         with self._wake:
             return not self._stopping
@@ -381,12 +404,38 @@ class LocalEngine:
         namespace: str | None = None,
         idle_ttl_seconds: float | None = None,
     ) -> LocalContext:
+        owner = _Reply[None](asyncio.get_running_loop().create_future())
+        entry = self._queue_fit(spec, owner, namespace, idle_ttl_seconds)
+        try:
+            await owner.wait()
+        except asyncio.CancelledError:
+            # Also when the fit has just finished: nobody would hold the context.
+            self._close_held(entry)
+            raise
+        return LocalContext(self, entry)
+
+    def fit_blocking(self, spec: ContextSpec) -> LocalContext:
+        """As `fit`, but the calling thread waits for the answer."""
+        owner = _Reply[None](Future())
+        entry = self._queue_fit(spec, owner, None, None)
+        try:
+            owner.wait_blocking()
+        except BaseException:  # Ctrl-C, or whatever else a signal handler raises.
+            self._close_held(entry)
+            raise
+        return LocalContext(self, entry)
+
+    def _queue_fit(
+        self,
+        spec: ContextSpec,
+        owner: _Reply[None],
+        namespace: str | None,
+        idle_ttl_seconds: float | None,
+    ) -> _Entry:
         if idle_ttl_seconds is not None and not idle_ttl_seconds > 0:
             raise InvalidRequestError("idle_ttl_seconds must be positive")
-        backend, spec = self._resolve(spec)
-        owner = _Reply[None](asyncio.get_running_loop().create_future())
+        spec = self._resolve(spec)
         entry = _Entry(
-            backend=backend,
             summary=_summary(spec),
             namespace=namespace,
             spec=spec,
@@ -398,13 +447,7 @@ class LocalEngine:
             self._check_open()
             self._fits.setdefault(namespace, deque()).append(entry)
             self._wake.notify()
-        try:
-            await owner.wait()
-        except asyncio.CancelledError:
-            # Also when the fit has just finished: nobody would hold the context.
-            self._close_held(entry)
-            raise
-        return LocalContext(self, entry)
+        return entry
 
     def context(self, context_id: str, *, namespace: str | None = None) -> LocalContext:
         with self._wake:
@@ -421,8 +464,9 @@ class LocalEngine:
     async def predict(
         self, spec: ContextSpec, rows: ArrowTable, *, namespace: str | None = None
     ) -> Result:
-        backend, spec = self._resolve(spec)
-        request = _request(rows, spec.features, self._max_query_rows)
+        spec = self._resolve(spec)
+        reply = _Reply[Result](asyncio.get_running_loop().create_future())
+        request = _request(rows, spec.features, self._max_query_rows, reply)
         key = None
         if namespace is not None:
             size = spec.rows.get_total_buffer_size()
@@ -437,7 +481,6 @@ class LocalEngine:
             entry = None if key is None else self._reusable.get(key)
             if entry is None:
                 entry = _Entry(
-                    backend=backend,
                     summary=_summary(spec),
                     namespace=namespace,
                     spec=spec,
@@ -451,10 +494,31 @@ class LocalEngine:
         return await self._answer_to(entry, request)
 
     async def close(self) -> None:
+        self._start_closing()  # Here, so that nothing starts before the thread below does.
+        await asyncio.to_thread(self._worker.join)
+
+    def close_blocking(self) -> None:
+        self._start_closing()
+        self._worker.join()
+
+    def _start_closing(self) -> None:
         with self._wake:
             self._stopping = True
             self._wake.notify()
-        await asyncio.to_thread(self._worker.join)
+
+    def let_go(self, context: LocalContext | None) -> None:
+        """Close a context, or the engine if None, without waiting for either.
+
+        For finalizers. The garbage collector may run them in a thread that holds the lock,
+        so this never waits for it. If the worker was about to sleep just then, it finds
+        out when it next wakes up.
+        """
+        self._let_go.put(None if context is None else context._entry)
+        if self._wake.acquire(blocking=False):
+            try:
+                self._wake.notify()
+            finally:
+                self._wake.release()
 
     async def __aenter__(self) -> Self:
         return self
@@ -463,13 +527,28 @@ class LocalEngine:
         await self.close()
 
     async def _predict_held(self, entry: _Entry, rows: ArrowTable) -> Result:
-        request = _request(rows, entry.summary.features, self._max_query_rows)
+        reply = _Reply[Result](asyncio.get_running_loop().create_future())
+        request = self._queue_held(entry, rows, reply)
+        return await self._answer_to(entry, request)
+
+    def _predict_held_blocking(self, entry: _Entry, rows: ArrowTable) -> Result:
+        request = self._queue_held(entry, rows, _Reply[Result](Future()))
+        try:
+            return request.reply.wait_blocking()
+        except BaseException:  # As in `fit_blocking`.
+            self._give_up(entry, request)
+            raise
+
+    def _queue_held(
+        self, entry: _Entry, rows: ArrowTable, reply: _Reply[Result]
+    ) -> _Request:
+        request = _request(rows, entry.summary.features, self._max_query_rows, reply)
         with self._wake:
             self._check_open()
             if entry.closed or entry.expired(request.submitted):
                 raise _not_found(entry.id)
             self._enqueue(entry, request)
-        return await self._answer_to(entry, request)
+        return request
 
     def _close_held(self, entry: _Entry) -> None:
         with self._wake:
@@ -482,19 +561,24 @@ class LocalEngine:
         try:
             return await request.reply.wait()
         except asyncio.CancelledError:
-            with self._wake:
-                request.cancelled = True
-                if request in entry.waiting:
-                    entry.waiting.remove(request)
-                self._drop_unwanted_fit(entry)
-                if entry.closed and not entry.waiting:
-                    self._to_release.append(entry)
-                    self._wake.notify()
+            self._give_up(entry, request)
             raise
 
-    def _resolve(self, spec: ContextSpec) -> tuple[Backend[Any], ContextSpec]:
+    def _give_up(self, entry: _Entry, request: _Request) -> None:
+        with self._wake:
+            request.cancelled = True
+            if request in entry.waiting:
+                entry.waiting.remove(request)
+            self._drop_unwanted_fit(entry)
+            if entry.closed and not entry.waiting:
+                self._to_release.append(entry)
+                self._wake.notify()
+
+    def _resolve(self, spec: ContextSpec) -> ContextSpec:
         backend = self._backends.get(spec.model)
         if backend is None:
+            with self._wake:
+                self._check_open()  # A closed engine has no models left.
             known = [info.id for info in self._infos]
             raise ModelNotFoundError(
                 f"unknown model {spec.model!r}; use one of {known}"
@@ -510,7 +594,7 @@ class LocalEngine:
         ):
             if count > limit:
                 raise TooLargeError(f"{info.id} takes {limit} {name}, not {count}")
-        return backend, replace(
+        return replace(
             spec,
             model=info.id,
             features=dict(spec.features),
@@ -571,12 +655,23 @@ class LocalEngine:
     def _wait(self) -> bool:
         with self._wake:
             while not (
-                self._stopping or self._ready or self._to_release or self._fit_is_due()
+                self._stopping
+                or self._ready
+                or self._to_release
+                or self._fit_is_due()
+                or not self._let_go.empty()
             ):
                 left = self._next_sweep - monotonic()
                 if left <= 0:
                     break
-                self._wake.wait(None if left == inf else min(left, 3600.0))
+                self._wake.wait(min(left, 3600.0))
+            while not self._let_go.empty():
+                entry = self._let_go.get()
+                if entry is None:
+                    self._stopping = True
+                else:
+                    self._unlink(entry)
+                    self._to_release.append(entry)
             return not self._stopping
 
     def _stop(self) -> None:
@@ -596,6 +691,7 @@ class LocalEngine:
         self._to_restore.put(None)
         self._restorer.join()
         self._fitting = self._outcome = None
+        self._backends = {}  # Or a context that a caller still has would keep the weights.
 
     def _sweep(self) -> None:
         """Release what has been closed or has expired."""
@@ -681,7 +777,7 @@ class LocalEngine:
             entry.serving = entry.take(self._batch_rows(entry))
             if not entry.serving:
                 return  # All cancelled, and the entry may be released by now.
-            kind = _kind(entry)
+            kind = self._kind(entry)
             others = [] if kind is None else self._take_others(entry, kind)
         entries = [entry, *others]
         most = max(sum(r.rows.num_rows for r in e.serving) for e in entries)
@@ -707,7 +803,7 @@ class LocalEngine:
 
     def _take_others(self, first: _Entry, kind: Hashable) -> list[_Entry]:
         """More contexts whose requests can go into the same call, if that is faster."""
-        backend = first.backend
+        backend = self._backend(first)
         assert isinstance(backend, PredictsTogether)
         limit = self._batch_rows(first)
         rows = sum(request.rows.num_rows for request in first.serving)
@@ -719,7 +815,7 @@ class LocalEngine:
                 break
             if not entry.waiting:  # All cancelled, and it may be released by now.
                 continue
-            if entry.backend is backend and _kind(entry) == kind:
+            if self._backend(entry) is backend and self._kind(entry) == kind:
                 serving = entry.take(room)
                 asked = sum(request.rows.num_rows for request in serving)
                 if asked > room:  # A single request that is too large to join.
@@ -788,7 +884,7 @@ class LocalEngine:
 
     def _call_together(self, entries: list[_Entry]) -> list[_Call | None]:
         """One call for all, or None for each if it fails, which one of them may cause."""
-        backend = entries[0].backend
+        backend = self._backend(entries[0])
         assert isinstance(backend, PredictsTogether)
         try:
             merged = [self._merge(entry, entry.serving) for entry in entries]
@@ -829,7 +925,7 @@ class LocalEngine:
             if call is None:
                 group, rest, rows = self._merge(entry, batch)
                 with self._predicting(entry, rows.num_rows):
-                    result = entry.backend.predict(entry.fitted, rows)
+                    result = self._backend(entry).predict(entry.fitted, rows)
                 stopped = monotonic()
             else:
                 group, rest, rows, result, started, stopped = call
@@ -862,6 +958,17 @@ class LocalEngine:
         _set_apart(group[half:])
         return [], [*group, *rest]
 
+    def _backend(self, entry: _Entry) -> Backend[Any]:
+        return self._backends[entry.summary.model]
+
+    def _kind(self, entry: _Entry) -> Hashable:
+        """Equal for contexts that one call can answer, and None for one that is always
+        alone."""
+        backend = self._backend(entry)
+        if isinstance(backend, PredictsTogether):
+            return backend.together(entry.fitted)
+        return None
+
     def _batch_rows(self, entry: _Entry) -> int:
         if self._max_batch_rows is not None:
             return self._max_batch_rows
@@ -871,7 +978,7 @@ class LocalEngine:
         if streams := self._streams.get(entry.summary.model):
             # Threads stay as they are: 1 or 16 made no difference to Kumo.
             return streams.predicting()
-        self._share_threads(entry.backend, rows, entry.summary.num_estimators)
+        self._share_threads(self._backend(entry), rows, entry.summary.num_estimators)
         return nullcontext()
 
     def _share_threads(self, backend: Backend[Any], rows: int, estimators: int) -> None:
@@ -1044,11 +1151,12 @@ class LocalEngine:
         self._take_free_threads()
         entry.fit_started = monotonic()
         try:
-            if refusal := self._foreseen(entry.backend, spec, room):
+            backend = self._backend(entry)
+            if refusal := self._foreseen(backend, spec, room):
                 outcome = refusal, 0
             else:
                 with nullcontext() if streams is None else streams.fitting():
-                    fitted = entry.backend.fit(spec, checkpoint)
+                    fitted = backend.fit(spec, checkpoint)
                 outcome = fitted, fitted.nbytes
         except _Abandoned:
             outcome = _closing(), 0
@@ -1082,14 +1190,6 @@ class LocalEngine:
         self._use_threads(max(1, self._threads - busy))
 
 
-def _kind(entry: _Entry) -> Hashable:
-    """Equal for contexts that one call can answer, and None for one that is always alone."""
-    backend = entry.backend
-    if isinstance(backend, PredictsTogether):
-        return backend.together(entry.fitted)
-    return None
-
-
 def _streams(backends: Iterable[Backend[Any]]) -> "dict[str, Streams]":
     """Of each model on a GPU. Those on the same one share them."""
     by_model = {}
@@ -1102,6 +1202,23 @@ def _streams(backends: Iterable[Backend[Any]]) -> "dict[str, Streams]":
                 by_device[backend.device] = Streams(backend.device)
             by_model[backend.info.id] = by_device[backend.device]
     return by_model
+
+
+def _by_name(
+    backends: Sequence[Backend[Any]],
+) -> tuple[dict[str, Backend[Any]], tuple[ModelInfo, ...]]:
+    """The models by id and alias, and what to say of each."""
+    by_name: dict[str, Backend[Any]] = {}
+    for backend in backends:
+        if backend.info.id in by_name:
+            raise ValueError(f"two models are named {backend.info.id!r}")
+        by_name[backend.info.id] = backend
+    infos = []
+    for backend in backends:
+        free = [a for a in backend.info.aliases if a not in by_name]
+        by_name |= dict.fromkeys(free, backend)
+        infos.append(replace(backend.info, aliases=tuple(free)))
+    return by_name, tuple(infos)
 
 
 def _restore_default_threads(torch: Any, numbers: SimpleQueue[int | None]) -> None:
@@ -1138,7 +1255,10 @@ def _summary(spec: ContextSpec) -> ContextSummary:
 
 
 def _request(
-    rows: ArrowTable, features: Mapping[str, ColumnType], max_rows: int
+    rows: ArrowTable,
+    features: Mapping[str, ColumnType],
+    max_rows: int,
+    reply: _Reply[Result],
 ) -> _Request:
     table = as_table(rows)
     if table.num_rows == 0:
@@ -1156,7 +1276,7 @@ def _request(
     return _Request(
         # Requests that differ only in the rest can now merge.
         rows=table.select([*features]).replace_schema_metadata(None),
-        reply=_Reply(asyncio.get_running_loop().create_future()),
+        reply=reply,
         submitted=monotonic(),
         size=table.num_rows,
     )

@@ -64,45 +64,29 @@ print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 
 ### Without a server
 
+`LocalClient` runs the model inside your program:
+
 ```python
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["crake", "pandas"]
+# dependencies = ["crake"]
 # ///
-import asyncio
-
 from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
 
-from crake import models
-from crake.api import ColumnType, ContextSpec, Task
-from crake.engine import LocalEngine
+from crake import CrakeClassifier, LocalClient
 
+X, y = load_breast_cancer(return_X_y=True)
+X_train, X_test, y_train, y_test = train_test_split(X, y, random_state=0)
 
-async def main():
-    data = load_breast_cancer(as_frame=True)
-    names = data.feature_names.tolist()
-    train, test = train_test_split(data.frame, random_state=0)
-
-    model = "kumo-tabular-small"
-    spec = ContextSpec(
-        model=model,
-        task=Task.CLASSIFICATION,
-        rows=train,
-        target="target",
-        features=dict.fromkeys(names, ColumnType.NUMERICAL),
-    )
-    async with (
-        LocalEngine([models.load(model)]) as engine,
-        await engine.fit(spec) as context,
-    ):
-        result = await context.predict(test[names])
-    print(result.labels()[:5])
-    print(result.probabilities[:5])
-
-
-asyncio.run(main())
+with LocalClient() as client:
+    clf = CrakeClassifier("kumo-tabular-small", client=client)
+    clf.fit(X_train, y_train)  # loads the model, the first time
+    print(clf.score(X_test, y_test))
+    print(clf.predict_proba(X_test[:5]))
 ```
+
+In an async program, [`AsyncLocalClient`](https://github.com/Hunterlige/crake/blob/main/API.md#without-a-server) does not hold up the event loop.
 
 ## Examples
 
