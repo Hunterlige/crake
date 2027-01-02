@@ -72,6 +72,27 @@ Each case starts with a table of every model, then has one table per foundation 
 
 **Warm-up** is left out. Before anything is timed, each process fits 64 rows and predicts one, because tabctx does something similar while it loads and the others do not. The first predict at each size and on each context is not counted either.
 
+## The readme's chart
+
+Kumo-Tabular small with 1 estimator on `adult:2000`, on an Apple M4 Max on 1 January 2027. Medians of 3 processes at 2 and at 10 threads, and each engine gets whichever was faster for it. The time of 1,000 requests is worked out from the requests per second of 8 callers. `sdm` is a library and not a server, so its callers take turns behind a lock. Both give the same ROC AUC and log loss.
+
+```bash
+for threads in 2 10; do
+  uv run bench/benchmark.py --impls crake,sdm --models kumo-tabular-small --cases adult:2000 --threads $threads
+  cp bench/out/summary.json bench/out/readme-$threads.json
+done
+uv run bench/plot_readme.py bench/out/readme-2.json bench/out/readme-10.json
+```
+
+Other table sizes, measured the same way on 28 December 2026, Crake against `sdm`:
+
+| Context rows | Predict one row | Fit | 8 callers, requests per second |
+| ---: | ---: | ---: | ---: |
+| 500 | 1.2 ms, 6.5 ms (5.5x) | 30 ms, 117 ms (3.9x) | 2,385, 153 (16x) |
+| 1,000 | 1.1 ms, 6.8 ms (6.1x) | 56 ms, 202 ms (3.6x) | 2,158, 148 (15x) |
+| 2,000 | 1.4 ms, 7.0 ms (5.1x) | 113 ms, 361 ms (3.2x) | 1,944, 135 (14x) |
+| 4,000 | 1.8 ms, 8.5 ms (4.8x) | 273 ms, 851 ms (3.1x) | 1,573, 121 (13x) |
+
 ## Speed against accuracy
 
 ![Speed against accuracy with 1,000 context rows](speed-accuracy-adult-1000.svg)

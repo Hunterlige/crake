@@ -9,15 +9,18 @@
 A fast inference engine for tabular foundation models, which predict from a table of labeled rows without training on it.
 
 <p align="center">
-  <img alt="Bar charts of Kumo-Tabular on a CPU: Crake predicts one row 4.8 to 6.1 times faster than sdm, fits 3.1 to 3.9 times faster, and serves 8 callers 13 to 16 times the requests." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-vs-sdm.png">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-speed-dark.svg">
+    <img alt="Kumo-Tabular on a CPU with a table of 2,000 rows. Predict one row: Crake 1.4 ms, sdm 8.0 ms. Fit the table: Crake 114 ms, sdm 384 ms. Answer 1,000 requests from 8 callers: Crake 0.5 s, sdm 8.1 s." src="https://raw.githubusercontent.com/Hunterlige/crake/main/bench/kumo-speed-light.svg">
+  </picture>
 </p>
 
 <p align="center">
-  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>. <a href="https://github.com/Hunterlige/crake/blob/main/bench/README.md">Details</a>.</i>
+  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>, whose callers take turns behind a lock. <a href="https://github.com/Hunterlige/crake/blob/main/bench/README.md#the-readmes-chart">Details and other table sizes</a>.</i>
 </p>
 
-- ⚡️ About 5x faster predictions than `sdm`
-- 👥 About 14x the requests of `sdm` with 8 callers
+- ⚡️ Over 5x faster predictions than `sdm`
+- 👥 About 16x the requests of `sdm` with 8 callers
 - 🎯 Same answers as the libraries the models run on, up to rounding
 - 🧩 Six model families: Kumo-Tabular, TabICL, TabDPT, TabPFN, SurvivalPFN and CausalPFN
 - 🐍 Installable via `pip`, with a scikit-learn client
