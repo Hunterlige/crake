@@ -16,7 +16,7 @@ A fast inference engine for tabular foundation models, which predict from a tabl
 </p>
 
 <p align="center">
-  <i>Kumo-Tabular small on an Apple M4 Max, against NVIDIA's own library, <code>sdm</code>, whose callers take turns behind a lock. <a href="https://github.com/Hunterlige/crake/blob/main/bench/README.md#the-readmes-chart">Details and other table sizes</a>.</i>
+  <i>Kumo-Tabular small, 2,000-row table, Apple M4 Max. <code>sdm</code> is NVIDIA's own library. <a href="https://github.com/Hunterlige/crake/blob/main/bench/README.md#the-readmes-chart">Details and other table sizes</a>.</i>
 </p>
 
 - ⚡️ Over 5x faster predictions than `sdm`

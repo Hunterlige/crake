@@ -47,7 +47,7 @@ MEASURES: dict[str, Callable[[Row], float]] = {
 }
 
 WIDTH, LEFT, BARS, LONGEST, RATIO = 860, 24, 84, 500, 836
-TOP, STEP, BAR = 112, 104, 22
+TOP, STEP, BAR = 24, 104, 22
 
 
 def duration(ms: float, beside: float) -> str:
@@ -61,8 +61,8 @@ def times_faster(ratio: float) -> str:
     return f"{ratio:.0f}×" if ratio >= 10 else f"{ratio:.1f}×"
 
 
-def draw(times: dict[str, dict[str, float]], rows: int, colors: dict[str, str]) -> str:
-    height = TOP + STEP * len(times) + 20
+def draw(times: dict[str, dict[str, float]], colors: dict[str, str]) -> str:
+    height = TOP + STEP * len(times) - 8
     parts: list[str] = []
 
     def text(x: float, y: float, words: str, size: int, color: str, more: str = ""):
@@ -72,9 +72,6 @@ def draw(times: dict[str, dict[str, float]], rows: int, colors: dict[str, str]) 
         )
 
     bold, right = 'font-weight="600"', 'text-anchor="end"'
-    text(LEFT, 42, "Kumo-Tabular on a CPU: Crake against sdm", 24, "ink", bold)
-    about = f"sdm is NVIDIA’s own library. Table of {rows:,} rows. Shorter is faster."
-    text(LEFT, 70, about, 16, "muted")
     for i, (name, taken) in enumerate(times.items()):
         y = TOP + i * STEP
         text(LEFT, y + 6, name, 16, "ink", bold)
@@ -141,10 +138,9 @@ def main() -> None:
         }
         for name, measure in MEASURES.items()
     }
-    size = int(cases.pop().partition(":")[2])
     for theme, colors in THEMES.items():
         path = args.out / f"kumo-speed-{theme}.svg"
-        path.write_text(draw(times, size, colors))
+        path.write_text(draw(times, colors))
         print(path)
 
 
