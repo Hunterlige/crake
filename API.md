@@ -194,8 +194,6 @@ Save it as `request.json` and send it:
 curl http://127.0.0.1:8000/v1/predictions -H 'Content-Type: application/json' -d @request.json
 ```
 
-[examples/sessions.sh](examples/sessions.sh) does the same with a session.
-
 - **Model:** `kumo-tabular` without a size is the first Kumo-Tabular model the server was started with.
 - **Create session** answers `{"session_id": "...", "model": "..."}`.
 - **`metadata.request_id`**, of up to 1,000 characters, comes back as the answer's `id`.

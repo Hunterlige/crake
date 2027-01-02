@@ -2237,7 +2237,7 @@ def test_models_without_torch_need_none():
 import runpy, sys
 sys.modules["torch"] = None
 import crake.server
-runpy.run_path("examples/toy_model.py", run_name="__main__")
+runpy.run_path("tests/toy_model.py", run_name="__main__")
 """
     root = Path(__file__).parent.parent
     subprocess.run([sys.executable, "-c", code], cwd=root, check=True)

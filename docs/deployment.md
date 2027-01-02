@@ -12,7 +12,7 @@ It listens only once its models are loaded, so a server that answers `GET /v1/he
 
 **Weights** come from Hugging Face on the first start and are cached in `~/.cache/huggingface`, or under `HF_HOME`. Keep that directory between restarts. To fetch them ahead of time, for an image or a machine without a network, run `crake download` with the same models, and the same `--task` if you use it. It loads nothing into memory, and prints the files. With `HF_HUB_OFFLINE=1` the server uses the cache and does not contact Hugging Face.
 
-**Without your own server:** a Python program can run the engine itself, as [`examples/survival.py`](../examples/survival.py) does.
+**Without your own server:** a Python program can run the model itself, with [`LocalClient`](../API.md#without-a-server).
 
 ## Sessions
 

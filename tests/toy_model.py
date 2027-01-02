@@ -4,7 +4,7 @@ It classifies a row by a softmax vote of the labeled rows nearest to it. That is
 of attention without weights, and it splits like the real models: a fit prepares keys and
 values from the labeled rows, and a predict compares its own rows with them.
 
-    uv run --no-sync python examples/toy_model.py
+    uv run --no-sync python tests/toy_model.py
 """
 
 import asyncio

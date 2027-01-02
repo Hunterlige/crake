@@ -1,6 +1,6 @@
 # Adding a model
 
-A model is a **backend**: a class with an `info`, a `fit` and a `predict`. The engine does the rest: threads, queues, merging, memory and HTTP. This guide builds a tiny backend from start to finish. All of its code is in [`examples/toy_model.py`](../examples/toy_model.py).
+A model is a **backend**: a class with an `info`, a `fit` and a `predict`. The engine does the rest: threads, queues, merging, memory and HTTP. This guide builds a tiny backend from start to finish. All of its code is in [`tests/toy_model.py`](../tests/toy_model.py).
 
 ## Does it fit?
 
@@ -95,7 +95,7 @@ async with LocalEngine([ToyBackend()]) as engine:
 ```
 
 ```bash
-uv run --no-sync python examples/toy_model.py
+uv run --no-sync python tests/toy_model.py
 ```
 
 This fits a table, asks about 200 rows at once and one by one, and prints the largest difference between the two.

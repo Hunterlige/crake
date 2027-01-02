@@ -42,10 +42,6 @@ crake serve kumo-tabular-small
 Then, in another terminal:
 
 ```python
-# /// script
-# requires-python = ">=3.13"
-# dependencies = ["crake"]
-# ///
 from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
 
@@ -60,17 +56,11 @@ print(clf.score(X_test, y_test))
 print(clf.predict_proba(X_test[:5]))  # sends five rows and reuses the fit
 ```
 
-`X` and `y` can be polars, pandas, DuckDB or pyarrow tables too.
-
 ### Without a server
 
 `LocalClient` runs the model inside your program:
 
 ```python
-# /// script
-# requires-python = ">=3.13"
-# dependencies = ["crake"]
-# ///
 from sklearn.datasets import load_breast_cancer
 from sklearn.model_selection import train_test_split
 
@@ -87,18 +77,6 @@ with LocalClient() as client:
 ```
 
 In an async program, [`AsyncLocalClient`](https://github.com/Hunterlige/crake/blob/main/API.md#without-a-server) does not hold up the event loop.
-
-## Examples
-
-All on small tables, to run from a clone of this repository:
-
-| | Shows | Needs |
-| --- | --- | --- |
-| [churn_polars.py](https://github.com/Hunterlige/crake/blob/main/examples/churn_polars.py) | scikit-learn with a polars table that has text and missing values | the server above, and `pip install polars` |
-| [quantiles.py](https://github.com/Hunterlige/crake/blob/main/examples/quantiles.py) | a range for each prediction | the server above |
-| [sessions.sh](https://github.com/Hunterlige/crake/blob/main/examples/sessions.sh) | HTTP with curl | the server above |
-| [survival.py](https://github.com/Hunterlige/crake/blob/main/examples/survival.py) | time until an event, with the engine inside a Python program | nothing more |
-| [toy_model.py](https://github.com/Hunterlige/crake/blob/main/examples/toy_model.py) | a model of your own | nothing more |
 
 ## Models
 
